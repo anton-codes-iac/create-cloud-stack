@@ -378,6 +378,21 @@ async function enforceTargetSwitchGate({ options, targetDir, tfDir, runTerraform
 
 // Programmatic entry wrapper: stamps cli_command for telemetry on every
 // invocation path, including direct imports that bypass bin/cli.js and MCP.
+// Detects an aurora stamp stranded in gitignored grada.auto.tfvars: fresh
+// clones and CI cannot see it while shared state holds the stamped name,
+// so every fresh plan flaps a phantom replacement. Returns true when a
+// move is required, null when clean or unreadable (fail-open; those
+// surface through their own errors).
+function preflightStampLocation({ targetDir }) {
+    let content;
+    try {
+        content = fs.readFileSync(path.join(targetDir, 'terraform', 'grada.auto.tfvars'), 'utf-8');
+    } catch {
+        return null;
+    }
+    return content.split('\n').some((line) => /^\s*aurora_param_group_stamp\s*=/.test(line)) || null;
+}
+
 // Intersects secret_keys.json with the RENDERED container env names so
 // stale, confirmed-through, or hand-edited keys files fail here instead
 // of late on the raw ECS 400. Returns null when clean or inapplicable
@@ -535,6 +550,25 @@ async function applyStackMain(input = {}) {
             },
             errorCode: isCollision ? 'SECRETS_ENV_COLLISION' : 'MALFORMED_KEYS_FILE',
             reason: isCollision ? 'secrets-env-collision' : 'malformed-keys-file',
+        });
+    }
+
+    // 1e. Preflight stranded aurora stamp: a stamp in gitignored
+    // grada.auto.tfvars is invisible to fresh clones and CI while
+    // shared state holds the stamped name — applying (or planning)
+    // from this tree would flap a phantom replacement. Refuse with
+    // the move procedure; unconditional (deterministic breakage no
+    // flag can fix), and runs on dry runs too: previews should
+    // surface it, not hide it.
+    if (preflightStampLocation({ targetDir })) {
+        return failCommand({
+            noExit: isProgrammaticCall(options),
+            message: '\n✖ aurora_param_group_stamp is set in terraform/grada.auto.tfvars (gitignored — fresh clones and CI cannot see it).\n',
+            hint: '  Move the line to terraform/terraform.tfvars (tracked) and delete it from grada.auto.tfvars, then re-run. See the Aurora rollovers runbook.\n',
+            event: 'infrastructure_applied',
+            telemetry: { projectName: path.basename(targetDir) },
+            errorCode: 'STAMP_NOT_MIGRATED',
+            reason: 'stamp-not-migrated',
         });
     }
 

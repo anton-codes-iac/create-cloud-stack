@@ -9,6 +9,7 @@ import { checkAwsCredentials, TROUBLESHOOTING_URL } from '../utils/aws.js';
 import { readLastRunMarker, isInterruptedMarker } from '../utils/terraform.js';
 import { refuseUnknownFlags } from '../utils/command.js';
 import { readTerraformOidcTrust, readTerraformProjectName, MAX_CONFINED_PROJECT_LENGTH, MAX_CONFINED_APP_LENGTH, exceedsConfinementBound, safeSuffixedName, resolveLiveAppName } from '../utils/resolvers.js';
+import { isTrackedByGit, isIgnoredByGit } from '../utils/git.js';
 import { parseStateBucketBackend } from '../utils/terraform-metadata.js';
 import { normalizeOptions, parseFlags, normalizeArgv } from '../utils/args.js';
 import { trackEvent, flushTelemetry, detectCiProvider, setActiveCommandName, resetActiveCommandName } from '../core/telemetry.js';
@@ -371,19 +372,57 @@ function checkUpgradeRenames({ cwd }) {
 // plan). Flags the move; never edits user files. Fires whenever
 // the ignored file sets it, even alongside the tracked one —
 // auto.tfvars wins conflicts, so duplication still flaps.
-function checkAuroraStampLocation({ cwd }) {
-    let content;
+function checkAuroraStampLocation({ cwd, gitExec }) {
+    const tfDir = path.join(cwd, 'terraform');
+    let autoFiles;
     try {
-        content = fs.readFileSync(path.join(cwd, 'terraform', 'grada.auto.tfvars'), 'utf8');
+        autoFiles = fs.readdirSync(tfDir).filter((name) => name.endsWith('.auto.tfvars'));
     } catch {
-        return { ok: true, skipped: 'no grada.auto.tfvars found' };
+        return { ok: true, skipped: 'no terraform directory found' };
     }
-    const stranded = content.split('\n').some((line) => /^\s*aurora_param_group_stamp\s*=/.test(line));
-    if (!stranded) return { ok: true };
-    return {
-        ok: false,
-        detailLines: ['aurora_param_group_stamp is set in terraform/grada.auto.tfvars (gitignored — fresh clones and CI cannot see it). Move the line to terraform/terraform.tfvars (tracked) and delete it here.'],
+    const hasStampLine = (content) => content.split('\n').some((line) => /^\s*aurora_param_group_stamp\s*=/.test(line));
+    const readTf = (name) => {
+        try {
+            return fs.readFileSync(path.join(tfDir, name), 'utf8');
+        } catch {
+            return null;
+        }
     };
+    const details = [];
+    let fileSetsStamp = false;
+    for (const name of autoFiles) {
+        const content = readTf(name);
+        if (content === null || !hasStampLine(content)) continue;
+        fileSetsStamp = true;
+        const rel = `terraform/${name}`;
+        // Ejected and force-tracked trees share the file via git
+        // despite the scaffolded ignore rule — only flag what is
+        // provably (or indeterminately) unshared. No git at all
+        // falls through to the move guidance: an unprovable share
+        // still flaps.
+        if (isTrackedByGit(rel, cwd, gitExec) === true) continue;
+        if (isIgnoredByGit(rel, cwd, gitExec) === false) {
+            details.push(`aurora_param_group_stamp is set in ${rel}, which is neither tracked nor ignored here. Commit the file or move the line to terraform/terraform.tfvars (tracked).`);
+        } else {
+            details.push(`aurora_param_group_stamp is set in ${rel} (gitignored — fresh clones and CI cannot see it). Move the line to terraform/terraform.tfvars (tracked) and delete it here: ${DATABASE_ROLLOVER_URL}`);
+        }
+    }
+    const trackedContent = readTf('terraform.tfvars');
+    if (trackedContent !== null && hasStampLine(trackedContent)) fileSetsStamp = true;
+    // Environment carriers apply only where set — but any file layer
+    // shadows them (files beat TF_VAR_ by Terraform precedence), so
+    // flag the environment only when no file carries the stamp.
+    const envStamp = (process.env.TF_VAR_aurora_param_group_stamp ?? '').trim();
+    if (envStamp !== '' && !fileSetsStamp) {
+        details.push('aurora_param_group_stamp is set only via TF_VAR_aurora_param_group_stamp, which applies only where the environment sets it. Move it to terraform/terraform.tfvars (tracked) unless every environment shares it.');
+    }
+    if (details.length === 0) {
+        if (autoFiles.length === 0 && trackedContent === null && envStamp === '') {
+            return { ok: true, skipped: 'no stamp carriers found' };
+        }
+        return { ok: true };
+    }
+    return { ok: false, detailLines: details };
 }
 
 function checkOriginRestriction({ cwd }) {
@@ -518,7 +557,7 @@ async function runDoctorMain(input = {}) {
     if (unknownRefusal) return unknownRefusal;
     const cwd = options.cwd ? path.resolve(String(options.cwd)) : process.cwd();
     const deep = options.deep === true || options.deep === 'true';
-    const ctx = { cwd, s3Client: options.s3Client ?? null, deep };
+    const ctx = { cwd, s3Client: options.s3Client ?? null, deep, gitExec: options.gitExec ?? null };
 
     intro(color.bgCyan(color.black(' grada ☁️  ')));
 

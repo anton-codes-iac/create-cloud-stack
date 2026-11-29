@@ -34,3 +34,32 @@ export function readGitHubRepoFromRemote(cwd = process.cwd(), execImpl = execSyn
     }
     return parseGitHubRepoFromUrl(url);
 }
+
+// Runs one git query, mapping exit codes to answers. Never throws:
+// exit 0 is true, exit 1 is a clean false (no match), anything else
+// (missing git, non-repos) is null (unknown — the caller picks the
+// conservative branch).
+function gitQuery(args, cwd, execImpl) {
+    const run = execImpl ?? execSync;
+    try {
+        run(`git ${args}`, { cwd, stdio: 'pipe' });
+        return true;
+    } catch (error) {
+        if (error && error.status === 1) return false;
+        return null;
+    }
+}
+
+// Whether a repo-relative path is tracked by git (shared via clones
+// regardless of ignore rules). Tri-state, never throws. Pass an
+// execImpl to stub git in tests; null uses the real binary.
+export function isTrackedByGit(relPath, cwd = process.cwd(), execImpl = null) {
+    return gitQuery(`ls-files --error-unmatch -- ${JSON.stringify(relPath)}`, cwd, execImpl);
+}
+
+// Whether a repo-relative path is gitignored. Tri-state, never
+// throws. Note ejected trees negate the grada rules, so ignored
+// and tracked are checked independently, never assumed.
+export function isIgnoredByGit(relPath, cwd = process.cwd(), execImpl = null) {
+    return gitQuery(`check-ignore -q -- ${JSON.stringify(relPath)}`, cwd, execImpl);
+}

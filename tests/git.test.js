@@ -3,6 +3,8 @@ import {
     parseGitHubRepoFromUrl,
     isValidGitHubRepoSlug,
     readGitHubRepoFromRemote,
+    isTrackedByGit,
+    isIgnoredByGit,
 } from '../src/utils/git.js';
 
 describe('parseGitHubRepoFromUrl', () => {
@@ -74,5 +76,38 @@ describe('readGitHubRepoFromRemote', () => {
     it('returns null for non-GitHub remotes', () => {
         const execImpl = () => Buffer.from('https://gitlab.com/acme/widgets.git\n');
         expect(readGitHubRepoFromRemote('/tmp/whatever', execImpl)).toBeNull();
+    });
+});
+
+describe('isTrackedByGit', () => {
+    const statusError = (status) => () => { const error = new Error('git failed'); error.status = status; throw error; };
+
+    it('returns true when ls-files matches', () => {
+        expect(isTrackedByGit('a.tf', '/tmp/whatever', () => '')).toBe(true);
+    });
+
+    it('returns false on clean exit 1 (untracked)', () => {
+        expect(isTrackedByGit('a.tf', '/tmp/whatever', statusError(1))).toBe(false);
+    });
+
+    it('returns null when git itself fails (non-repo, missing binary)', () => {
+        expect(isTrackedByGit('a.tf', '/tmp/whatever', statusError(128))).toBeNull();
+        expect(isTrackedByGit('a.tf', '/tmp/whatever', () => { throw new Error('spawn ENOENT'); })).toBeNull();
+    });
+});
+
+describe('isIgnoredByGit', () => {
+    const statusError = (status) => () => { const error = new Error('git failed'); error.status = status; throw error; };
+
+    it('returns true when check-ignore matches', () => {
+        expect(isIgnoredByGit('a.tf', '/tmp/whatever', () => '')).toBe(true);
+    });
+
+    it('returns false on clean exit 1 (not ignored)', () => {
+        expect(isIgnoredByGit('a.tf', '/tmp/whatever', statusError(1))).toBe(false);
+    });
+
+    it('returns null when git itself fails', () => {
+        expect(isIgnoredByGit('a.tf', '/tmp/whatever', statusError(128))).toBeNull();
     });
 });

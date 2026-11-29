@@ -1171,6 +1171,24 @@ describe('S27: project-aware doctor checks (R2)', () => {
         }
     });
 
+    it('prints the rollover URL in the flagged stamp output', async () => {
+        // Warn-grade hints never print — the URL must ride in the
+        // detail lines like the sibling TLS flag, not the hint.
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'terraform', 'grada.auto.tfvars'), 'aurora_param_group_stamp = "17"\n');
+        const { output, restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            expect(output.join('\n')).toContain('database-connections.md#aurora-major-version-rollovers');
+        } finally {
+            restore();
+        }
+    });
+
     it('flags the ignored stamp even when terraform.tfvars also sets it', async () => {
         // auto.tfvars wins over terraform.tfvars, so a both-set stamp
         // still flaps — the ignored entry must move, not duplicate.
@@ -1210,18 +1228,36 @@ describe('S27: project-aware doctor checks (R2)', () => {
         }
     });
 
-    it('skips honestly with no ignored file to inspect', async () => {
+    it('passes a stamp living in tracked terraform.tfvars', async () => {
+        // The terminal home for the stamp: positively verified, not
+        // skipped — the check reads the tracked file to shadow env
+        // carriers and confirm the migration landed.
         fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
         fs.writeFileSync(
             path.join(tmpDir, 'terraform', 'main.tf'),
             'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
         );
         fs.writeFileSync(path.join(tmpDir, 'terraform', 'terraform.tfvars'), 'aurora_param_group_stamp = "17"\n');
+        const { restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
+                check_aurora_stamp_location: true,
+            }));
+        } finally {
+            restore();
+        }
+    });
+
+    it('skips honestly with no stamp carriers anywhere', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
         const { output, restore } = captureLog();
         try {
             await runDoctor({ cwd: tmpDir });
-            // Tracked stamps never flag: with no ignored file there is
-            // nothing stranded to inspect.
             expect(output.join('\n')).toMatch(/stamp location.*skipped/i);
         } finally {
             restore();
@@ -1246,6 +1282,128 @@ describe('S27: project-aware doctor checks (R2)', () => {
         try {
             await runDoctor({ cwd: tmpDir });
             expect(output.join('\n')).toContain('database-connections.md#aurora-major-version-rollovers');
+        } finally {
+            restore();
+        }
+    });
+
+    it('stays silent when the stamped file is tracked by git', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'terraform', 'grada.auto.tfvars'), 'aurora_param_group_stamp = "17"\n');
+        // Force-tracked (or ejected with a negation rule): shared via
+        // git, so nothing is stranded.
+        const gitExec = () => '';
+        const { restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir, gitExec });
+            expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
+                check_aurora_stamp_location: true,
+            }));
+        } finally {
+            restore();
+        }
+    });
+
+    it('tells uncommitted negated files to commit instead of move', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'terraform', 'grada.auto.tfvars'), 'aurora_param_group_stamp = "17"\n');
+        // Negated ignore rule but never committed: not tracked, not
+        // ignored — the fix is committing, not moving.
+        const gitExec = () => { const error = new Error('no match'); error.status = 1; throw error; };
+        const { output, restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir, gitExec });
+            expect(output.join('\n')).toMatch(/commit/i);
+        } finally {
+            restore();
+        }
+    });
+
+    it('flags a stamp carried only by TF_VAR_ in the environment', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        const saved = process.env.TF_VAR_aurora_param_group_stamp;
+        process.env.TF_VAR_aurora_param_group_stamp = '17';
+        const { output, restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            expect(output.join('\n')).toMatch(/TF_VAR_aurora_param_group_stamp/);
+            expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
+                check_aurora_stamp_location: false,
+            }));
+        } finally {
+            if (saved === undefined) delete process.env.TF_VAR_aurora_param_group_stamp;
+            else process.env.TF_VAR_aurora_param_group_stamp = saved;
+            restore();
+        }
+    });
+
+    it('stays silent when a tracked file shadows the environment stamp', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'terraform', 'terraform.tfvars'), 'aurora_param_group_stamp = "17"\n');
+        const saved = process.env.TF_VAR_aurora_param_group_stamp;
+        process.env.TF_VAR_aurora_param_group_stamp = '16';
+        const { restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
+                check_aurora_stamp_location: true,
+            }));
+        } finally {
+            if (saved === undefined) delete process.env.TF_VAR_aurora_param_group_stamp;
+            else process.env.TF_VAR_aurora_param_group_stamp = saved;
+            restore();
+        }
+    });
+
+    it('flags a stamp in a custom auto.tfvars carrier by name', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'terraform', 'team.auto.tfvars'), 'aurora_param_group_stamp = "17"\n');
+        const { output, restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            expect(output.join('\n')).toMatch(/team\.auto\.tfvars/);
+            expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
+                check_aurora_stamp_location: false,
+            }));
+        } finally {
+            restore();
+        }
+    });
+
+    it('stays silent when the custom carrier file is tracked', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'terraform', 'team.auto.tfvars'), 'aurora_param_group_stamp = "17"\n');
+        const gitExec = () => '';
+        const { restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir, gitExec });
+            expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
+                check_aurora_stamp_location: true,
+            }));
         } finally {
             restore();
         }

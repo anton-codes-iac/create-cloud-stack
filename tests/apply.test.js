@@ -680,6 +680,71 @@ describe('Command: apply (mocked terraform spawn)', () => {
     );
   });
 
+  it('preflight refuses a stamp stranded in grada.auto.tfvars before terraform runs', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({});
+    expect(result).toMatchObject({ ok: false });
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(trackEvent).toHaveBeenCalledWith(
+      'infrastructure_applied',
+      expect.objectContaining({ success: false, error_code: 'STAMP_NOT_MIGRATED' })
+    );
+  });
+
+  it('preflight refuses stranded stamps on dry runs too', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ isDryRun: true });
+    expect(result).toMatchObject({ ok: false });
+    expect(result.dryRun).toBeUndefined();
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('preflight passes stamps living in terraform.tfvars', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/terraform.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+
+    await expect(applyStack({ isDryRun: true })).resolves.toEqual({ ok: true, dryRun: true });
+  });
+
+  it('preflight passes with no stamp anywhere', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+    });
+
+    await expect(applyStack({ isDryRun: true })).resolves.toEqual({ ok: true, dryRun: true });
+  });
+
+  it('preflight refuses when both tfvars files set the stamp', async () => {
+    // auto.tfvars wins conflicts, so a both-set stamp still flaps —
+    // the ignored entry must move, not duplicate.
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+      'terraform/terraform.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({});
+    expect(result).toMatchObject({ ok: false });
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(trackEvent).toHaveBeenCalledWith(
+      'infrastructure_applied',
+      expect.objectContaining({ success: false, error_code: 'STAMP_NOT_MIGRATED' })
+    );
+  });
+
   it('preflight rejects malformed keys files before terraform runs', async () => {
     writeProject({
       'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
