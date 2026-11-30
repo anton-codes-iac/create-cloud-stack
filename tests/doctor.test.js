@@ -1322,6 +1322,7 @@ describe('S27: project-aware doctor checks (R2)', () => {
         try {
             await runDoctor({ cwd: tmpDir, gitExec });
             expect(output.join('\n')).toMatch(/commit/i);
+            expect(output.join('\n')).toContain('database-connections.md#aurora-major-version-rollovers');
         } finally {
             restore();
         }
@@ -1339,6 +1340,7 @@ describe('S27: project-aware doctor checks (R2)', () => {
         try {
             await runDoctor({ cwd: tmpDir });
             expect(output.join('\n')).toMatch(/TF_VAR_aurora_param_group_stamp/);
+            expect(output.join('\n')).toContain('database-connections.md#aurora-major-version-rollovers');
             expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
                 check_aurora_stamp_location: false,
             }));
@@ -1405,6 +1407,31 @@ describe('S27: project-aware doctor checks (R2)', () => {
                 check_aurora_stamp_location: true,
             }));
         } finally {
+            restore();
+        }
+    });
+
+    it.each([
+        'x$(touch MARKER298).auto.tfvars',
+        'x`touch MARKER298b`.auto.tfvars',
+    ])('never executes crafted carrier filenames (%s)', async (evilName) => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'terraform', evilName), 'aurora_param_group_stamp = "17"\n');
+        const { output, restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            // The check still flags the carrier (function preserved)…
+            expect(output.join('\n')).toMatch(/aurora_param_group_stamp/);
+            // …but nothing executes.
+            expect(fs.existsSync(path.join(tmpDir, 'MARKER298'))).toBe(false);
+            expect(fs.existsSync(path.join(tmpDir, 'MARKER298b'))).toBe(false);
+        } finally {
+            fs.rmSync(path.join(tmpDir, 'MARKER298'), { force: true });
+            fs.rmSync(path.join(tmpDir, 'MARKER298b'), { force: true });
             restore();
         }
     });

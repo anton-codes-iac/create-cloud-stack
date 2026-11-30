@@ -9,7 +9,7 @@ import { checkAwsCredentials, TROUBLESHOOTING_URL } from '../utils/aws.js';
 import { readLastRunMarker, isInterruptedMarker } from '../utils/terraform.js';
 import { refuseUnknownFlags } from '../utils/command.js';
 import { readTerraformOidcTrust, readTerraformProjectName, MAX_CONFINED_PROJECT_LENGTH, MAX_CONFINED_APP_LENGTH, exceedsConfinementBound, safeSuffixedName, resolveLiveAppName } from '../utils/resolvers.js';
-import { isTrackedByGit, isIgnoredByGit } from '../utils/git.js';
+import { findStampCarriers, STAMP_RUNBOOK_URL } from '../utils/stamp-location.js';
 import { parseStateBucketBackend } from '../utils/terraform-metadata.js';
 import { normalizeOptions, parseFlags, normalizeArgv } from '../utils/args.js';
 import { trackEvent, flushTelemetry, detectCiProvider, setActiveCommandName, resetActiveCommandName } from '../core/telemetry.js';
@@ -17,7 +17,6 @@ import { trackEvent, flushTelemetry, detectCiProvider, setActiveCommandName, res
 // Anchor into the troubleshooting guide's post-upgrade runbook (same
 // github-blob shape the DLQ alarm uses for its runbook link).
 const UPGRADE_RUNBOOK_URL = 'https://github.com/grada-run/grada/blob/main/apps/docs/src/content/docs/guides/troubleshooting.md#after-a-cli-upgrade-unexpected-replacements';
-const DATABASE_ROLLOVER_URL = 'https://github.com/grada-run/grada/blob/main/apps/docs/src/content/docs/guides/database-connections.md#aurora-major-version-rollovers';
 
 // Checks are data: `{ id, label, scope, severity, run, hint }`.
 // - scope `toolchain` always runs; scope `project` runs only inside a
@@ -44,7 +43,7 @@ export const PROJECT_CHECKS = [
     { id: 'origin_restriction', label: 'ALB origin restriction', scope: 'project', severity: 'warn', run: checkOriginRestriction, hint: () => 'Re-run npx grada-run init to add the CloudFront origin-secret wiring, then apply.' },
     { id: 'name_confinement_bound', label: 'Project name confinement bound', scope: 'project', severity: 'warn', run: checkNameConfinementBound, hint: () => 'Shorten the project name (re-scaffold into a fresh tree and migrate state) or switch to a shorter workspace; the residual and its bounds are documented in the CI/CD pipeline guide.' },
     { id: 'upgrade_renames', label: 'Upgrade resource renames', scope: 'project', severity: 'warn', run: checkUpgradeRenames, hint: () => `Review the plan before applying, then follow the upgrade section of the troubleshooting guide: ${UPGRADE_RUNBOOK_URL}` },
-    { id: 'aurora_stamp_location', label: 'Aurora stamp location', scope: 'project', severity: 'warn', run: checkAuroraStampLocation, hint: () => `Move the stamp to terraform/terraform.tfvars, then follow the rollover section: ${DATABASE_ROLLOVER_URL}` },
+    { id: 'aurora_stamp_location', label: 'Aurora stamp location', scope: 'project', severity: 'warn', run: checkAuroraStampLocation, hint: () => `Move the stamp to terraform/terraform.tfvars, then follow the rollover section: ${STAMP_RUNBOOK_URL}` },
 ];
 
 const INSTALL_HINTS = {
@@ -337,7 +336,7 @@ function checkUpgradeRenames({ cwd }) {
             // create-before-destroy makes it apply (destroy-first
             // faults on the attached group).
             if (rel === 'database-aurora-postgresql.tf' && line.includes('aurorapg${')) {
-                renames.push(`aws_rds_cluster_parameter_group.ssl (${rel}): one-time TLS parameter group replacement on refresh (pending-reboot). Follow the Aurora rollovers section: ${DATABASE_ROLLOVER_URL}`);
+                renames.push(`aws_rds_cluster_parameter_group.ssl (${rel}): one-time TLS parameter group replacement on refresh (pending-reboot). Follow the Aurora rollovers section: ${STAMP_RUNBOOK_URL}`);
                 continue;
             }
             const trunc = parseTruncationLine(line);
@@ -373,51 +372,31 @@ function checkUpgradeRenames({ cwd }) {
 // the ignored file sets it, even alongside the tracked one —
 // auto.tfvars wins conflicts, so duplication still flaps.
 function checkAuroraStampLocation({ cwd, gitExec }) {
-    const tfDir = path.join(cwd, 'terraform');
-    let autoFiles;
-    try {
-        autoFiles = fs.readdirSync(tfDir).filter((name) => name.endsWith('.auto.tfvars'));
-    } catch {
-        return { ok: true, skipped: 'no terraform directory found' };
-    }
-    const hasStampLine = (content) => content.split('\n').some((line) => /^\s*aurora_param_group_stamp\s*=/.test(line));
-    const readTf = (name) => {
-        try {
-            return fs.readFileSync(path.join(tfDir, name), 'utf8');
-        } catch {
-            return null;
-        }
-    };
+    // Carrier assessment is shared with the apply gate
+    // (utils/stamp-location.js) so warn and refuse can never
+    // disagree; only the env layer is doctor-side (the gate
+    // deliberately ignores it — TF_VAR_ is consistent on the
+    // applier, and firing would break legit CI var passing).
+    const { carriers, trackedSetsStamp, inspected } = findStampCarriers({ cwd, gitExec });
     const details = [];
-    let fileSetsStamp = false;
-    for (const name of autoFiles) {
-        const content = readTf(name);
-        if (content === null || !hasStampLine(content)) continue;
-        fileSetsStamp = true;
-        const rel = `terraform/${name}`;
-        // Ejected and force-tracked trees share the file via git
-        // despite the scaffolded ignore rule — only flag what is
-        // provably (or indeterminately) unshared. No git at all
-        // falls through to the move guidance: an unprovable share
-        // still flaps.
-        if (isTrackedByGit(rel, cwd, gitExec) === true) continue;
-        if (isIgnoredByGit(rel, cwd, gitExec) === false) {
-            details.push(`aurora_param_group_stamp is set in ${rel}, which is neither tracked nor ignored here. Commit the file or move the line to terraform/terraform.tfvars (tracked).`);
+    for (const carrier of carriers) {
+        if (carrier.sharing === 'tracked') continue;
+        if (carrier.sharing === 'uncommitted') {
+            details.push(`aurora_param_group_stamp is set in ${carrier.rel}, which is neither tracked nor ignored here. Commit the file or move the line to terraform/terraform.tfvars (tracked): ${STAMP_RUNBOOK_URL}`);
         } else {
-            details.push(`aurora_param_group_stamp is set in ${rel} (gitignored — fresh clones and CI cannot see it). Move the line to terraform/terraform.tfvars (tracked) and delete it here: ${DATABASE_ROLLOVER_URL}`);
+            details.push(`aurora_param_group_stamp is set in ${carrier.rel} (gitignored — fresh clones and CI cannot see it). Move the line to terraform/terraform.tfvars (tracked) and delete it here: ${STAMP_RUNBOOK_URL}`);
         }
     }
-    const trackedContent = readTf('terraform.tfvars');
-    if (trackedContent !== null && hasStampLine(trackedContent)) fileSetsStamp = true;
+    const fileSetsStamp = carriers.length > 0 || trackedSetsStamp;
     // Environment carriers apply only where set — but any file layer
     // shadows them (files beat TF_VAR_ by Terraform precedence), so
     // flag the environment only when no file carries the stamp.
     const envStamp = (process.env.TF_VAR_aurora_param_group_stamp ?? '').trim();
     if (envStamp !== '' && !fileSetsStamp) {
-        details.push('aurora_param_group_stamp is set only via TF_VAR_aurora_param_group_stamp, which applies only where the environment sets it. Move it to terraform/terraform.tfvars (tracked) unless every environment shares it.');
+        details.push(`aurora_param_group_stamp is set only via TF_VAR_aurora_param_group_stamp, which applies only where the environment sets it. Move it to terraform/terraform.tfvars (tracked) unless every environment shares it: ${STAMP_RUNBOOK_URL}`);
     }
     if (details.length === 0) {
-        if (autoFiles.length === 0 && trackedContent === null && envStamp === '') {
+        if (!inspected && envStamp === '') {
             return { ok: true, skipped: 'no stamp carriers found' };
         }
         return { ok: true };

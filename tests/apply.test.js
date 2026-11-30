@@ -13,12 +13,16 @@ const { mockSpawn } = vi.hoisted(() => ({
   mockSpawn: vi.fn(),
 }));
 
-vi.mock('child_process', () => ({
-  spawn: mockSpawn,
-  exec: vi.fn(),
-  execSync: vi.fn(),
-  spawnSync: vi.fn(),
-}));
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    spawn: mockSpawn,
+    exec: vi.fn(),
+    execSync: vi.fn(),
+    spawnSync: vi.fn(),
+  };
+});
 
 // --- Silence interactive UI ---
 
@@ -686,14 +690,21 @@ describe('Command: apply (mocked terraform spawn)', () => {
       'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
     });
     exitSpy.mockImplementation(() => { });
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => { });
 
-    const result = await applyStack({});
-    expect(result).toMatchObject({ ok: false });
-    expect(mockSpawn).not.toHaveBeenCalled();
-    expect(trackEvent).toHaveBeenCalledWith(
-      'infrastructure_applied',
-      expect.objectContaining({ success: false, error_code: 'STAMP_NOT_MIGRATED' })
-    );
+    try {
+      const result = await applyStack({});
+      expect(result).toMatchObject({ ok: false });
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(trackEvent).toHaveBeenCalledWith(
+        'infrastructure_applied',
+        expect.objectContaining({ success: false, error_code: 'STAMP_NOT_MIGRATED' })
+      );
+      const text = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(text).toContain('database-connections.md#aurora-major-version-rollovers');
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 
   it('preflight refuses stranded stamps on dry runs too', async () => {
@@ -739,6 +750,117 @@ describe('Command: apply (mocked terraform spawn)', () => {
     const result = await applyStack({});
     expect(result).toMatchObject({ ok: false });
     expect(mockSpawn).not.toHaveBeenCalled();
+    expect(trackEvent).toHaveBeenCalledWith(
+      'infrastructure_applied',
+      expect.objectContaining({ success: false, error_code: 'STAMP_NOT_MIGRATED' })
+    );
+  });
+
+  it('preflight refuses stamps in custom auto.tfvars carriers too', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/team.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({});
+    expect(result).toMatchObject({ ok: false });
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(trackEvent).toHaveBeenCalledWith(
+      'infrastructure_applied',
+      expect.objectContaining({ success: false, error_code: 'STAMP_NOT_MIGRATED' })
+    );
+  });
+
+  it('preflight passes a stamp in a git-tracked carrier file', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+
+    await expect(applyStack({ isDryRun: true, gitExec: () => '' })).resolves.toEqual({ ok: true, dryRun: true });
+  });
+
+  it('preflight ignores environment-carried stamps (consistent on the applier)', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+    });
+    const saved = process.env.TF_VAR_aurora_param_group_stamp;
+    process.env.TF_VAR_aurora_param_group_stamp = '17';
+    try {
+      await expect(applyStack({ isDryRun: true })).resolves.toEqual({ ok: true, dryRun: true });
+    } finally {
+      if (saved === undefined) delete process.env.TF_VAR_aurora_param_group_stamp;
+      else process.env.TF_VAR_aurora_param_group_stamp = saved;
+    }
+  });
+
+  it('offers to migrate the stamp on accept and proceeds', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': '# managed header\ncreate_oidc_provider = false\naurora_param_group_stamp = "17"\n',
+    });
+    clack.mockConfirm.mockResolvedValue(true);
+
+    const result = await applyStack({ isDryRun: true, headless: false });
+    expect(result).toMatchObject({ ok: true, dryRun: true });
+    const ignored = fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8');
+    expect(ignored).not.toContain('aurora_param_group_stamp');
+    expect(ignored).toContain('create_oidc_provider = false');
+    const tracked = fs.readFileSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'), 'utf8');
+    expect(tracked).toContain('aurora_param_group_stamp = "17"');
+    expect(trackEvent).toHaveBeenCalledWith('stamp_migrated', expect.objectContaining({}));
+  });
+
+  it('leaves files untouched when the migration offer is declined', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    clack.mockConfirm.mockResolvedValue(false);
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ isDryRun: true, headless: false });
+    expect(result).toMatchObject({ ok: false });
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8')).toContain('aurora_param_group_stamp');
+    expect(fs.existsSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'))).toBe(false);
+  });
+
+  it('migrates without asking under --auto-approve', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+
+    const result = await applyStack({ isDryRun: true, autoApprove: true });
+    expect(result).toMatchObject({ ok: true, dryRun: true });
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'), 'utf8')).toContain('aurora_param_group_stamp = "17"');
+  });
+
+  it('refuses instead of guessing when carriers disagree on the value', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+      'terraform/team.auto.tfvars': 'aurora_param_group_stamp = "18"\n',
+    });
+    clack.mockConfirm.mockResolvedValue(true);
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ isDryRun: true, headless: false });
+    expect(result).toMatchObject({ ok: false });
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8')).toContain('aurora_param_group_stamp');
+    expect(fs.existsSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'))).toBe(false);
+  });
+
+  it('never retries migration twice in one run', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ _stampMigrated: true });
+    expect(result).toMatchObject({ ok: false });
     expect(trackEvent).toHaveBeenCalledWith(
       'infrastructure_applied',
       expect.objectContaining({ success: false, error_code: 'STAMP_NOT_MIGRATED' })

@@ -96,6 +96,23 @@ describe('isTrackedByGit', () => {
     });
 });
 
+describe('git helpers never invoke a shell', () => {
+    it.each([
+        ['isTrackedByGit', 'x$(touch MARKER).auto.tfvars'],
+        ['isIgnoredByGit', 'x`touch MARKER`.auto.tfvars'],
+    ])('%s passes the path as argv, never interpolated', async (name, evil) => {
+        const git = await import('../src/utils/git.js');
+        const calls = [];
+        const execImpl = (...args) => { calls.push(args); return ''; };
+        git[name](`terraform/${evil}`, '/tmp/whatever', execImpl);
+        expect(calls).toHaveLength(1);
+        // [file, args, opts]: the crafted name travels verbatim as one
+        // argv element, so no shell ever interprets it.
+        expect(calls[0][0]).toBe('git');
+        expect(calls[0][1]).toContain(`terraform/${evil}`);
+    });
+});
+
 describe('isIgnoredByGit', () => {
     const statusError = (status) => () => { const error = new Error('git failed'); error.status = status; throw error; };
 

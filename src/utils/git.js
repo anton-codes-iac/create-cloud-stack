@@ -1,4 +1,4 @@
-import { execSync } from 'child_process';
+import { execSync, execFileSync } from 'child_process';
 
 // GitHub owner (user/org) + repo slug: `owner/name`. Owner allows
 // alphanumerics and interior hyphens; repo names also allow . _ -.
@@ -39,10 +39,13 @@ export function readGitHubRepoFromRemote(cwd = process.cwd(), execImpl = execSyn
 // exit 0 is true, exit 1 is a clean false (no match), anything else
 // (missing git, non-repos) is null (unknown — the caller picks the
 // conservative branch).
+// Security: paths arriving here come from directory listings (attacker
+// plantable via any repo file), so git ALWAYS runs via argv, never a
+// shell string — JSON quoting does not neutralize $()/backticks.
 function gitQuery(args, cwd, execImpl) {
-    const run = execImpl ?? execSync;
+    const run = execImpl ?? execFileSync;
     try {
-        run(`git ${args}`, { cwd, stdio: 'pipe' });
+        run('git', args, { cwd, stdio: 'pipe' });
         return true;
     } catch (error) {
         if (error && error.status === 1) return false;
@@ -54,12 +57,12 @@ function gitQuery(args, cwd, execImpl) {
 // regardless of ignore rules). Tri-state, never throws. Pass an
 // execImpl to stub git in tests; null uses the real binary.
 export function isTrackedByGit(relPath, cwd = process.cwd(), execImpl = null) {
-    return gitQuery(`ls-files --error-unmatch -- ${JSON.stringify(relPath)}`, cwd, execImpl);
+    return gitQuery(['ls-files', '--error-unmatch', '--', relPath], cwd, execImpl);
 }
 
 // Whether a repo-relative path is gitignored. Tri-state, never
 // throws. Note ejected trees negate the grada rules, so ignored
 // and tracked are checked independently, never assumed.
 export function isIgnoredByGit(relPath, cwd = process.cwd(), execImpl = null) {
-    return gitQuery(`check-ignore -q -- ${JSON.stringify(relPath)}`, cwd, execImpl);
+    return gitQuery(['check-ignore', '-q', '--', relPath], cwd, execImpl);
 }
