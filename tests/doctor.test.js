@@ -1264,6 +1264,26 @@ describe('S27: project-aware doctor checks (R2)', () => {
         }
     });
 
+    it('tells symlink carriers to resolve by hand, never auto-moving through links', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'outside.tfvars'), 'aurora_param_group_stamp = "17"\n');
+        fs.symlinkSync(path.join(tmpDir, 'outside.tfvars'), path.join(tmpDir, 'terraform', 'link.auto.tfvars'));
+        const { output, restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            expect(output.join('\n')).toMatch(/symlink/i);
+            expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
+                check_aurora_stamp_location: false,
+            }));
+        } finally {
+            restore();
+        }
+    });
+
     it('routes the TLS flag through the upgrade section to the rollover section', async () => {
         const guide = fs.readFileSync('apps/docs/src/content/docs/guides/troubleshooting.md', 'utf8');
         expect(guide).toContain('aurora-major-version-rollovers');

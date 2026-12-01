@@ -38,7 +38,7 @@ export function isProgrammaticCall(options = {}) {
 export async function refuseIfNonInteractive(options = {}, spec = {}) {
     const opts = normalizeOptions(options);
     if (shouldAutoApprove(opts) || !resolveHeadless(opts)) return null;
-    const { message, hint, event, telemetry, errorCode, resultExtra } = spec;
+    const { message, hint, event, telemetry, errorCode, reason, resultExtra } = spec;
     return failCommand({
         noExit: isProgrammaticCall(opts),
         message,
@@ -46,7 +46,7 @@ export async function refuseIfNonInteractive(options = {}, spec = {}) {
         event,
         telemetry,
         errorCode,
-        reason: 'non-interactive',
+        reason: reason ?? 'non-interactive',
         resultExtra,
         exitCode: 1,
     });

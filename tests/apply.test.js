@@ -720,6 +720,17 @@ describe('Command: apply (mocked terraform spawn)', () => {
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
+  it('keeps the stamp reason on headless refusals (no generic downgrade)', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ isDryRun: true });
+    expect(result).toMatchObject({ ok: false, reason: 'stamp-not-migrated' });
+  });
+
   it('preflight passes stamps living in terraform.tfvars', async () => {
     writeProject({
       'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
@@ -800,10 +811,23 @@ describe('Command: apply (mocked terraform spawn)', () => {
       'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
       'terraform/grada.auto.tfvars': '# managed header\ncreate_oidc_provider = false\naurora_param_group_stamp = "17"\n',
     });
+    mockSpawn.mockImplementation((cmd, args = []) => {
+      if (args[0] === 'init') return makeChild({ code: 0, stdout: 'init ok' });
+      if (args[0] === 'apply') return makeChild({ code: 0, stdout: 'apply complete' });
+      if (args[0] === 'output')
+        return makeChild({
+          code: 0,
+          stdout: JSON.stringify({
+            cloudfront_url: { value: 'https://d123.cloudfront.net' },
+            alb_direct_url: { value: 'http://alb-123.us-east-2.elb.amazonaws.com' },
+          }),
+        });
+      return makeChild({ code: 0 });
+    });
     clack.mockConfirm.mockResolvedValue(true);
 
-    const result = await applyStack({ isDryRun: true, headless: false });
-    expect(result).toMatchObject({ ok: true, dryRun: true });
+    const result = await applyStack({ isHeadless: false });
+    expect(result).toMatchObject({ ok: true });
     const ignored = fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8');
     expect(ignored).not.toContain('aurora_param_group_stamp');
     expect(ignored).toContain('create_oidc_provider = false');
@@ -827,13 +851,28 @@ describe('Command: apply (mocked terraform spawn)', () => {
   });
 
   it('migrates without asking under --auto-approve', async () => {
+    // Non-dry only: dry runs never mutate, even approved (303) —
+    // migration needs a real run.
     writeProject({
       'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
       'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
     });
+    mockSpawn.mockImplementation((cmd, args = []) => {
+      if (args[0] === 'init') return makeChild({ code: 0, stdout: 'init ok' });
+      if (args[0] === 'apply') return makeChild({ code: 0, stdout: 'apply complete' });
+      if (args[0] === 'output')
+        return makeChild({
+          code: 0,
+          stdout: JSON.stringify({
+            cloudfront_url: { value: 'https://d123.cloudfront.net' },
+            alb_direct_url: { value: 'http://alb-123.us-east-2.elb.amazonaws.com' },
+          }),
+        });
+      return makeChild({ code: 0 });
+    });
 
-    const result = await applyStack({ isDryRun: true, autoApprove: true });
-    expect(result).toMatchObject({ ok: true, dryRun: true });
+    const result = await applyStack({ autoApprove: true });
+    expect(result).toMatchObject({ ok: true });
     expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'), 'utf8')).toContain('aurora_param_group_stamp = "17"');
   });
 
@@ -849,6 +888,165 @@ describe('Command: apply (mocked terraform spawn)', () => {
     const result = await applyStack({ isDryRun: true, headless: false });
     expect(result).toMatchObject({ ok: false });
     expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8')).toContain('aurora_param_group_stamp');
+    expect(fs.existsSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'))).toBe(false);
+  });
+
+  it('re-confirms infrastructure after migrating (migration approval is not infra approval)', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    mockSpawn.mockImplementation((cmd, args = []) => {
+      if (args[0] === 'init') return makeChild({ code: 0, stdout: 'init ok' });
+      if (args[0] === 'apply') return makeChild({ code: 0, stdout: 'apply complete' });
+      if (args[0] === 'output')
+        return makeChild({
+          code: 0,
+          stdout: JSON.stringify({
+            cloudfront_url: { value: 'https://d123.cloudfront.net' },
+            alb_direct_url: { value: 'http://alb-123.us-east-2.elb.amazonaws.com' },
+          }),
+        });
+      return makeChild({ code: 0 });
+    });
+    clack.mockConfirm.mockResolvedValue(true); // accept migration
+    renderDryRunPreview.mockResolvedValueOnce(false); // decline infra
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ isHeadless: false });
+    expect(result).toMatchObject({ ok: false, reason: 'cancelled' });
+    expect(mockSpawn).not.toHaveBeenCalledWith('terraform', expect.arrayContaining(['apply']), expect.anything());
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'), 'utf8')).toContain('aurora_param_group_stamp = "17"');
+  });
+
+  it('dry runs never migrate, even with --auto-approve', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ isDryRun: true, autoApprove: true });
+    expect(result).toMatchObject({ ok: false });
+    expect(trackEvent).toHaveBeenCalledWith(
+      'infrastructure_applied',
+      expect.objectContaining({ success: false, error_code: 'STAMP_NOT_MIGRATED' })
+    );
+    expect(fs.existsSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'))).toBe(false);
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8')).toContain('aurora_param_group_stamp');
+  });
+
+  it('refuses when tracked and stranded carriers disagree on the value', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/aaa.auto.tfvars': 'aurora_param_group_stamp = "16"\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    const gitExec = (...args) => {
+      if (String(args[1]).includes('aaa.auto.tfvars')) return '';
+      const error = new Error('not a repo');
+      error.status = 128;
+      throw error;
+    };
+    clack.mockConfirm.mockResolvedValue(true);
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ isHeadless: false, gitExec });
+    expect(result).toMatchObject({ ok: false });
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8')).toContain('"17"');
+    expect(fs.existsSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'))).toBe(false);
+  });
+
+  it('migrates the agreed value out of tracked carriers too', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/aaa.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    mockSpawn.mockImplementation((cmd, args = []) => {
+      if (args[0] === 'init') return makeChild({ code: 0, stdout: 'init ok' });
+      if (args[0] === 'apply') return makeChild({ code: 0, stdout: 'apply complete' });
+      if (args[0] === 'output')
+        return makeChild({
+          code: 0,
+          stdout: JSON.stringify({
+            cloudfront_url: { value: 'https://d123.cloudfront.net' },
+            alb_direct_url: { value: 'http://alb-123.us-east-2.elb.amazonaws.com' },
+          }),
+        });
+      return makeChild({ code: 0 });
+    });
+    const gitExec = (...args) => {
+      if (String(args[1]).includes('aaa.auto.tfvars')) return '';
+      const error = new Error('not a repo');
+      error.status = 128;
+      throw error;
+    };
+
+    const result = await applyStack({ autoApprove: true, gitExec });
+    expect(result).toMatchObject({ ok: true });
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'aaa.auto.tfvars'), 'utf8')).not.toContain('aurora_param_group_stamp');
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8')).not.toContain('aurora_param_group_stamp');
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'), 'utf8')).toContain('aurora_param_group_stamp = "17"');
+  });
+
+  it('refuses without losing the value when the tree is unwritable', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    fs.chmodSync(path.join(process.cwd(), 'terraform'), 0o555);
+    exitSpy.mockImplementation(() => { });
+    try {
+      const result = await applyStack({ autoApprove: true });
+      expect(result).toMatchObject({ ok: false });
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8')).toContain('aurora_param_group_stamp');
+      expect(fs.existsSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'))).toBe(false);
+    } finally {
+      fs.chmodSync(path.join(process.cwd(), 'terraform'), 0o755);
+    }
+  });
+
+  it('round-trips quoted values verbatim through migration', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "a\\"b"\n',
+    });
+    mockSpawn.mockImplementation((cmd, args = []) => {
+      if (args[0] === 'init') return makeChild({ code: 0, stdout: 'init ok' });
+      if (args[0] === 'apply') return makeChild({ code: 0, stdout: 'apply complete' });
+      if (args[0] === 'output')
+        return makeChild({
+          code: 0,
+          stdout: JSON.stringify({
+            cloudfront_url: { value: 'https://d123.cloudfront.net' },
+            alb_direct_url: { value: 'http://alb-123.us-east-2.elb.amazonaws.com' },
+          }),
+        });
+      return makeChild({ code: 0 });
+    });
+
+    const result = await applyStack({ autoApprove: true });
+    expect(result).toMatchObject({ ok: true });
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'), 'utf8')).toContain('aurora_param_group_stamp = "a\\"b"');
+    expect(fs.readFileSync(path.join(process.cwd(), 'terraform', 'grada.auto.tfvars'), 'utf8')).not.toContain('aurora_param_group_stamp');
+  });
+
+  it('refuses symlink carriers without touching their targets', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+    });
+    fs.writeFileSync(path.join(process.cwd(), 'elsewhere.tfvars'), 'aurora_param_group_stamp = "17"\n');
+    fs.symlinkSync(path.join(process.cwd(), 'elsewhere.tfvars'), path.join(process.cwd(), 'terraform', 'link.auto.tfvars'));
+    clack.mockConfirm.mockResolvedValue(true);
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ isHeadless: false });
+    expect(result).toMatchObject({ ok: false });
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(process.cwd(), 'elsewhere.tfvars'), 'utf8')).toContain('aurora_param_group_stamp');
     expect(fs.existsSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'))).toBe(false);
   });
 

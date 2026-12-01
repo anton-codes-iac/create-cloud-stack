@@ -381,7 +381,9 @@ function checkAuroraStampLocation({ cwd, gitExec }) {
     const details = [];
     for (const carrier of carriers) {
         if (carrier.sharing === 'tracked') continue;
-        if (carrier.sharing === 'uncommitted') {
+        if (carrier.sharing === 'symlink') {
+            details.push(`aurora_param_group_stamp is set in ${carrier.rel}, which is a symlink — automatic migration never writes through links. Resolve it by hand (replace with a real file or move the value): ${STAMP_RUNBOOK_URL}`);
+        } else if (carrier.sharing === 'uncommitted') {
             details.push(`aurora_param_group_stamp is set in ${carrier.rel}, which is neither tracked nor ignored here. Commit the file or move the line to terraform/terraform.tfvars (tracked): ${STAMP_RUNBOOK_URL}`);
         } else {
             details.push(`aurora_param_group_stamp is set in ${carrier.rel} (gitignored — fresh clones and CI cannot see it). Move the line to terraform/terraform.tfvars (tracked) and delete it here: ${STAMP_RUNBOOK_URL}`);

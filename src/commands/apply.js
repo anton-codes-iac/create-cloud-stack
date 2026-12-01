@@ -13,7 +13,8 @@ import { runTerraformCommand, getTerraformOutputs, readLastRunMarker, isInterrup
 import { classifyTerraformError, countRecreateCollisions, getRunbook, ERROR_CODES, parseCollisionImports } from '../utils/terraform-errors.js';
 import { readInitManifest, recordAppliedTarget } from '../utils/backup.js';
 import { requireManagedTree, parseStateBucketBackend, upsertAutoTfvar } from '../utils/terraform-metadata.js';
-import { findStampCarriers, STAMP_RUNBOOK_URL } from '../utils/stamp-location.js';
+import { findStampCarriers, parseStampValue, STAMP_RUNBOOK_URL } from '../utils/stamp-location.js';
+import { atomicWriteFile } from '../utils/atomic-write.js';
 import { readTerraformComputeTarget, resolveRegion, readRenderedContainerEnvNames } from '../utils/resolvers.js';
 import { requireAwakeEnvironment, resolveSleepTarget, guardSleepingEnv } from '../utils/sleep-state.js';
 import { promptStateBucketRecovery, recreateStateBucket, offerInFlowRecovery, confirmRecoveryAction } from '../utils/recovery.js';
@@ -379,42 +380,35 @@ async function enforceTargetSwitchGate({ options, targetDir, tfDir, runTerraform
 
 // Programmatic entry wrapper: stamps cli_command for telemetry on every
 // invocation path, including direct imports that bypass bin/cli.js and MCP.
-// Collects unshared stamp carriers blocking the apply, using the same
-// assessment as the doctor flag (utils/stamp-location.js) so refuse
-// and warn can never disagree. Environment carriers are deliberately
-// excluded: TF_VAR_ is consistent on the applier, and firing would
-// break legit CI var passing. Returns the blocking carriers (empty
-// when clean or unreadable — fail-open; those surface through their
-// own errors).
-function preflightStampLocation({ targetDir, gitExec = null }) {
-    const { carriers } = findStampCarriers({ cwd: targetDir, gitExec });
-    return carriers.filter((carrier) => carrier.sharing !== 'tracked');
-}
-
 // Moves the aurora stamp from unshared carriers into tracked
-// terraform.tfvars. Reads every carrier value first and refuses to
-// guess when they disagree (or a line won't parse) — the caller
-// falls through to manual guidance with the cause appended. When
-// the tracked file already sets the stamp, the moved (effective)
-// value wins. Never deletes carrier files, only strips the lines.
-function migrateStampToTrackedFile({ targetDir, carriers }) {
+// terraform.tfvars. Reads every carrier value first (all carriers,
+// tracked included — a tracked file with a different value would
+// otherwise silently win by precedence after the move) and refuses
+// to guess when they disagree, a line won't parse, or a carrier is
+// a symlink — the caller falls through to manual guidance with the
+// cause appended. Writes the tracked file BEFORE stripping (a
+// failure mid-strip still leaves the value in place) and writes
+// everything atomically. When the tracked file already sets the
+// stamp, the moved (effective) value wins. Never deletes carrier
+// files, only strips the lines. Values round-trip verbatim,
+// escapes included — Terraform validation rejects junk loudly.
+async function migrateStampToTrackedFile({ targetDir, carriers }) {
+    const links = carriers.filter((carrier) => carrier.sharing === 'symlink').map((carrier) => carrier.rel);
+    if (links.length > 0) {
+        throw new Error(`${links.join(', ')} ${links.length === 1 ? 'is a symlink' : 'are symlinks'} — automatic migration never writes through links; resolve by hand first`);
+    }
     const values = new Map();
     for (const carrier of carriers) {
         const content = fs.readFileSync(path.join(targetDir, carrier.rel), 'utf8');
-        const match = content.split('\n').map((line) => /^\s*aurora_param_group_stamp\s*=\s*(?:"([^"]*)"|(\S+))/.exec(line)).find(Boolean);
-        if (!match) throw new Error(`could not parse the stamp line in ${carrier.rel}`);
-        values.set(carrier.rel, match[1] ?? match[2]);
+        const value = parseStampValue(content);
+        if (value === null) throw new Error(`could not parse the stamp line in ${carrier.rel}`);
+        values.set(carrier.rel, value);
     }
     const distinct = [...new Set(values.values())];
     if (distinct.length > 1) {
         throw new Error(`carriers disagree (${[...values.entries()].map(([rel, value]) => `${rel}=${value}`).join(', ')}) — reconcile them by hand first`);
     }
     const moved = distinct[0] ?? '';
-    for (const carrier of carriers) {
-        const full = path.join(targetDir, carrier.rel);
-        const content = fs.readFileSync(full, 'utf8');
-        fs.writeFileSync(full, content.split('\n').filter((line) => !/^\s*aurora_param_group_stamp\s*=/.test(line)).join('\n'));
-    }
     const trackedPath = path.join(targetDir, 'terraform', 'terraform.tfvars');
     let trackedLines = null;
     try {
@@ -424,11 +418,16 @@ function migrateStampToTrackedFile({ targetDir, carriers }) {
     }
     const stampedLine = `aurora_param_group_stamp = "${moved}"`;
     if (trackedLines === null) {
-        fs.writeFileSync(trackedPath, `# Aurora TLS group stamp (tracked — every clone and CI must see the same value).\n${stampedLine}\n`);
+        await atomicWriteFile(trackedPath, `# Aurora TLS group stamp (tracked — every clone and CI must see the same value).\n${stampedLine}\n`, 'utf8');
     } else if (trackedLines.some((line) => /^\s*aurora_param_group_stamp\s*=/.test(line))) {
-        fs.writeFileSync(trackedPath, trackedLines.map((line) => (/^\s*aurora_param_group_stamp\s*=/.test(line) ? stampedLine : line)).join('\n'));
+        await atomicWriteFile(trackedPath, trackedLines.map((line) => (/^\s*aurora_param_group_stamp\s*=/.test(line) ? stampedLine : line)).join('\n'), 'utf8');
     } else {
-        fs.writeFileSync(trackedPath, `${trackedLines.join('\n').replace(/\n*$/, '\n')}${stampedLine}\n`);
+        await atomicWriteFile(trackedPath, `${trackedLines.join('\n').replace(/\n*$/, '\n')}${stampedLine}\n`, 'utf8');
+    }
+    for (const carrier of carriers) {
+        const full = path.join(targetDir, carrier.rel);
+        const content = fs.readFileSync(full, 'utf8');
+        await atomicWriteFile(full, content.split('\n').filter((line) => !/^\s*aurora_param_group_stamp\s*=/.test(line)).join('\n'), 'utf8');
     }
     return moved;
 }
@@ -598,12 +597,16 @@ async function applyStackMain(input = {}) {
     // holds the stamped name — applying (or planning) from this tree
     // would flap a phantom replacement. Offer to migrate it into
     // tracked terraform.tfvars (confirm, or --auto-approve); without
-    // approval, refuse with the move procedure. Unconditional
-    // (deterministic breakage no flag can fix), and runs on dry runs
-    // too: previews should surface it, not hide it.
-    const strandedCarriers = preflightStampLocation({ targetDir, gitExec: options.gitExec ?? null });
+    // approval, refuse with the move procedure. The offer never
+    // runs on dry runs (dry runs never mutate) — those refuse
+    // directly. The retry re-renders the preview and re-confirms
+    // infrastructure: a file-move approval is not infra approval.
+    // Migration reconciles ALL carriers including tracked ones, so
+    // a tracked file can never silently win by precedence afterward.
+    const { carriers: stampCarriers } = findStampCarriers({ cwd: targetDir, gitExec: options.gitExec ?? null });
+    const strandedCarriers = stampCarriers.filter((carrier) => carrier.sharing !== 'tracked');
     let stampMigrateError = null;
-    if (strandedCarriers.length > 0 && options._stampMigrated !== true) {
+    if (strandedCarriers.length > 0 && options._stampMigrated !== true && !options.isDryRun) {
         const recovery = await offerInFlowRecovery({
             options,
             refusal: {
@@ -612,19 +615,20 @@ async function applyStackMain(input = {}) {
                 event: 'infrastructure_applied',
                 telemetry: { projectName: path.basename(targetDir) },
                 errorCode: 'STAMP_NOT_MIGRATED',
+                reason: 'stamp-not-migrated',
             },
             approve: () => confirmRecoveryAction(
                 `Move aurora_param_group_stamp to terraform/terraform.tfvars and retry? (${strandedCarriers.map((carrier) => carrier.rel).join(', ')})`
             ),
             act: async () => {
-                migrateStampToTrackedFile({ targetDir, carriers: strandedCarriers });
+                await migrateStampToTrackedFile({ targetDir, carriers: stampCarriers });
             },
         });
         if (recovery.status === 'refused') return recovery.refusal;
         if (recovery.status === 'recovered') {
             trackEvent('stamp_migrated', { projectName: path.basename(targetDir) });
             log.message(color.cyan('Migrated aurora_param_group_stamp to terraform.tfvars — retrying apply...'));
-            return applyStack({ ...options, _skipPreview: true, _stampMigrated: true });
+            return applyStack({ ...options, _stampMigrated: true });
         }
         // A failed move must not crash inside the preflight: fall
         // through to manual guidance with the cause appended.

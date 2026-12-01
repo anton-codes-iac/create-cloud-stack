@@ -7,6 +7,18 @@ export const TRACKED_STAMP_FILE = 'terraform.tfvars';
 export const STAMP_RUNBOOK_URL = 'https://github.com/grada-run/grada/blob/main/apps/docs/src/content/docs/guides/database-connections.md#aurora-major-version-rollovers';
 
 const STAMP_LINE_RE = new RegExp(`^\\s*${AURORA_STAMP_KEY}\\s*=`);
+// Quoted values honor backslash escapes so `= "a\"b"` parses as one
+// value; bare tokens (e.g. `= 17`) match the fallback. Returns the
+// raw inner text for verbatim round-trips (never unescaped).
+const STAMP_VALUE_RE = new RegExp(`^\\s*${AURORA_STAMP_KEY}\\s*=\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|(\\S+))`);
+
+export function parseStampValue(content) {
+    for (const line of String(content ?? '').split('\n')) {
+        const match = STAMP_VALUE_RE.exec(line);
+        if (match) return match[1] ?? match[2];
+    }
+    return null;
+}
 
 function fileSetsStamp(tfDir, name) {
     let content;
@@ -16,6 +28,14 @@ function fileSetsStamp(tfDir, name) {
         return false;
     }
     return content.split('\n').some((line) => STAMP_LINE_RE.test(line));
+}
+
+function isLink(tfDir, name) {
+    try {
+        return fs.lstatSync(path.join(tfDir, name)).isSymbolicLink();
+    } catch {
+        return false;
+    }
 }
 
 // Scans every stamp carrier in a tree: all *.auto.tfvars files (each
@@ -41,6 +61,12 @@ export function findStampCarriers({ cwd, gitExec = null } = {}) {
     for (const name of names) {
         if (!fileSetsStamp(tfDir, name)) continue;
         const rel = `terraform/${name}`;
+        // Symlinks never migrate in place (writing would follow the
+        // link outside the tree) — flagged for hand resolution.
+        if (isLink(tfDir, name)) {
+            carriers.push({ rel, sharing: 'symlink' });
+            continue;
+        }
         let sharing = 'unknown';
         if (isTrackedByGit(rel, cwd, gitExec) === true) {
             sharing = 'tracked';
