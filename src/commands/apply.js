@@ -410,6 +410,15 @@ async function migrateStampToTrackedFile({ targetDir, carriers }) {
     }
     const moved = distinct[0] ?? '';
     const trackedPath = path.join(targetDir, 'terraform', 'terraform.tfvars');
+    let trackedIsLink = false;
+    try {
+        trackedIsLink = fs.lstatSync(trackedPath).isSymbolicLink();
+    } catch {
+        trackedIsLink = false;
+    }
+    if (trackedIsLink) {
+        throw new Error('terraform/terraform.tfvars is a symlink — automatic migration never replaces links; resolve by hand first');
+    }
     let trackedLines = null;
     try {
         trackedLines = fs.readFileSync(trackedPath, 'utf8').split('\n');
@@ -618,7 +627,7 @@ async function applyStackMain(input = {}) {
                 reason: 'stamp-not-migrated',
             },
             approve: () => confirmRecoveryAction(
-                `Move aurora_param_group_stamp to terraform/terraform.tfvars and retry? (${strandedCarriers.map((carrier) => carrier.rel).join(', ')})`
+                `Move aurora_param_group_stamp to terraform/terraform.tfvars and retry? (${stampCarriers.map((carrier) => carrier.rel).join(', ')})`
             ),
             act: async () => {
                 await migrateStampToTrackedFile({ targetDir, carriers: stampCarriers });

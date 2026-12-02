@@ -1050,6 +1050,47 @@ describe('Command: apply (mocked terraform spawn)', () => {
     expect(fs.existsSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars'))).toBe(false);
   });
 
+  it('names every touched carrier in the migration prompt, tracked included', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/aaa.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    const gitExec = (...args) => {
+      if (String(args[1]).includes('aaa.auto.tfvars')) return '';
+      const error = new Error('not a repo');
+      error.status = 128;
+      throw error;
+    };
+    clack.mockConfirm.mockResolvedValue(false); // decline: prompt text is the assertion
+    exitSpy.mockImplementation(() => { });
+
+    await applyStack({ isHeadless: false, gitExec });
+    const prompt = clack.mockConfirm.mock.calls[0][0].message;
+    expect(prompt).toContain('terraform/aaa.auto.tfvars');
+    expect(prompt).toContain('terraform/grada.auto.tfvars');
+  });
+
+  it('refuses instead of replacing a symlinked terraform.tfvars', async () => {
+    writeProject({
+      'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
+      'terraform/grada.auto.tfvars': 'aurora_param_group_stamp = "17"\n',
+    });
+    fs.writeFileSync(path.join(process.cwd(), 'shared.tfvars'), '# shared\n');
+    fs.symlinkSync(
+      path.join(process.cwd(), 'shared.tfvars'),
+      path.join(process.cwd(), 'terraform', 'terraform.tfvars')
+    );
+    clack.mockConfirm.mockResolvedValue(true);
+    exitSpy.mockImplementation(() => { });
+
+    const result = await applyStack({ isHeadless: false });
+    expect(result).toMatchObject({ ok: false });
+    expect(mockSpawn).not.toHaveBeenCalled();
+    expect(fs.lstatSync(path.join(process.cwd(), 'terraform', 'terraform.tfvars')).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(path.join(process.cwd(), 'shared.tfvars'), 'utf8')).toBe('# shared\n');
+  });
+
   it('never retries migration twice in one run', async () => {
     writeProject({
       'terraform/main.tf': 'resource "aws_ecs_cluster" "main" {}\n',
