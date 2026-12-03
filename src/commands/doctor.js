@@ -377,7 +377,7 @@ function checkAuroraStampLocation({ cwd, gitExec }) {
     // disagree; only the env layer is doctor-side (the gate
     // deliberately ignores it — TF_VAR_ is consistent on the
     // applier, and firing would break legit CI var passing).
-    const { carriers, trackedSetsStamp, inspected } = findStampCarriers({ cwd, gitExec });
+    const { carriers, trackedSetsStamp, trackedIsSymlink, inspected } = findStampCarriers({ cwd, gitExec });
     const details = [];
     for (const carrier of carriers) {
         if (carrier.sharing === 'tracked') continue;
@@ -388,6 +388,12 @@ function checkAuroraStampLocation({ cwd, gitExec }) {
         } else {
             details.push(`aurora_param_group_stamp is set in ${carrier.rel} (gitignored — fresh clones and CI cannot see it). Move the line to terraform/terraform.tfvars (tracked) and delete it here: ${STAMP_RUNBOOK_URL}`);
         }
+    }
+    // A symlinked destination blocks the migration the carriers above
+    // need — but only worth mentioning while flagging; a lone link
+    // with nothing to migrate is a legitimate setup, not a finding.
+    if (details.length > 0 && trackedIsSymlink) {
+        details.push(`terraform/terraform.tfvars is itself a symlink, so automatic migration will refuse rather than replace it. Resolve it by hand (replace with a real file first): ${STAMP_RUNBOOK_URL}`);
     }
     const fileSetsStamp = carriers.length > 0 || trackedSetsStamp;
     // Environment carriers apply only where set — but any file layer

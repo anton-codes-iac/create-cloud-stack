@@ -78,11 +78,17 @@ export function findStampCarriers({ cwd, gitExec = null } = {}) {
         carriers.push({ rel, sharing });
     }
     let trackedExists = false;
+    let trackedIsSymlink = false;
     try {
         fs.accessSync(path.join(tfDir, TRACKED_STAMP_FILE));
         trackedExists = true;
     } catch {
         trackedExists = false;
     }
-    return { carriers, trackedSetsStamp: trackedExists && fileSetsStamp(tfDir, TRACKED_STAMP_FILE), inspected: names.length > 0 || trackedExists };
+    try {
+        trackedIsSymlink = fs.lstatSync(path.join(tfDir, TRACKED_STAMP_FILE)).isSymbolicLink();
+    } catch {
+        trackedIsSymlink = false;
+    }
+    return { carriers, trackedSetsStamp: trackedExists && fileSetsStamp(tfDir, TRACKED_STAMP_FILE), trackedIsSymlink, inspected: names.length > 0 || trackedExists };
 }

@@ -1456,6 +1456,45 @@ describe('S27: project-aware doctor checks (R2)', () => {
         }
     });
 
+    it('names a symlinked destination alongside stranded carriers', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'terraform', 'grada.auto.tfvars'), 'aurora_param_group_stamp = "17"\n');
+        fs.writeFileSync(path.join(tmpDir, 'shared.tfvars'), '# shared\n');
+        fs.symlinkSync(path.join(tmpDir, 'shared.tfvars'), path.join(tmpDir, 'terraform', 'terraform.tfvars'));
+        const { output, restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            expect(output.join('\n')).toMatch(/terraform\.tfvars.*symlink|symlink.*terraform\.tfvars/i);
+            expect(output.join('\n')).toContain('database-connections.md#aurora-major-version-rollovers');
+            expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
+                check_aurora_stamp_location: false,
+            }));
+        } finally {
+            restore();
+        }
+    });
+
+    it('stays silent about links with nothing to migrate', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'shared.tfvars'), '# shared\n');
+        fs.symlinkSync(path.join(tmpDir, 'shared.tfvars'), path.join(tmpDir, 'terraform', 'terraform.tfvars'));
+        const { output, restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            expect(output.join('\n')).not.toMatch(/symlink/i);
+        } finally {
+            restore();
+        }
+    });
+
     it('points the stamp hint at the live rollover section', () => {
         const check = PROJECT_CHECKS.find((entry) => entry.id === 'aurora_stamp_location');
         expect(check.hint()).toContain('database-connections.md#aurora-major-version-rollovers');
