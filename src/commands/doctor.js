@@ -402,6 +402,14 @@ function checkAuroraStampLocation({ cwd, gitExec }) {
     const envStamp = (process.env.TF_VAR_aurora_param_group_stamp ?? '').trim();
     if (envStamp !== '' && !fileSetsStamp) {
         details.push(`aurora_param_group_stamp is set only via TF_VAR_aurora_param_group_stamp, which applies only where the environment sets it. Move it to terraform/terraform.tfvars (tracked) unless every environment shares it: ${STAMP_RUNBOOK_URL}`);
+        // A symlinked destination needs its own caveat here too — but
+        // NOT the refusal sentence above: nothing refuses in the
+        // env-only case (the gate ignores env), so that wording
+        // would be false. Moving writes through the user's own link,
+        // which terraform still reads.
+        if (trackedIsSymlink) {
+            details.push(`Note: terraform/terraform.tfvars is a symlink, so the move would land in its target outside the tree. Replace it with a real file first if the value should live in git: ${STAMP_RUNBOOK_URL}`);
+        }
     }
     if (details.length === 0) {
         if (!inspected && envStamp === '') {

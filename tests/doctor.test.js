@@ -1495,6 +1495,35 @@ describe('S27: project-aware doctor checks (R2)', () => {
         }
     });
 
+    it('caveats a symlinked destination on env-only advice (no refusal wording)', async () => {
+        fs.mkdirSync(path.join(tmpDir, 'terraform'), { recursive: true });
+        fs.writeFileSync(
+            path.join(tmpDir, 'terraform', 'main.tf'),
+            'locals {\n  app_name = "myapp${local.env_suffix}"\n}\n'
+        );
+        fs.writeFileSync(path.join(tmpDir, 'shared.tfvars'), '# shared\n');
+        fs.symlinkSync(path.join(tmpDir, 'shared.tfvars'), path.join(tmpDir, 'terraform', 'terraform.tfvars'));
+        const saved = process.env.TF_VAR_aurora_param_group_stamp;
+        process.env.TF_VAR_aurora_param_group_stamp = '17';
+        const { output, restore } = captureLog();
+        try {
+            await runDoctor({ cwd: tmpDir });
+            const text = output.join('\n');
+            expect(text).toMatch(/symlink/i);
+            expect(text).toContain('database-connections.md#aurora-major-version-rollovers');
+            // No migration is ever attempted here, so refusal wording
+            // would be false — the caveat must stand on its own.
+            expect(text).not.toMatch(/will refuse/i);
+            expect(trackEvent).toHaveBeenCalledWith('doctor_run', expect.objectContaining({
+                check_aurora_stamp_location: false,
+            }));
+        } finally {
+            if (saved === undefined) delete process.env.TF_VAR_aurora_param_group_stamp;
+            else process.env.TF_VAR_aurora_param_group_stamp = saved;
+            restore();
+        }
+    });
+
     it('points the stamp hint at the live rollover section', () => {
         const check = PROJECT_CHECKS.find((entry) => entry.id === 'aurora_stamp_location');
         expect(check.hint()).toContain('database-connections.md#aurora-major-version-rollovers');
