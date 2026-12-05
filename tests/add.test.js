@@ -558,6 +558,7 @@ describe('db:redis generated terraform', () => {
         expect(rendered).toContain('num_cache_clusters         = 1');
         expect(rendered).toContain('parameter_group_name       = "default.valkey8"');
         expect(rendered).toContain('automatic_failover_enabled = false');
+        expect(rendered).toContain('at_rest_encryption_enabled = true');
         expect(rendered).not.toContain('resource "aws_elasticache_cluster"');
         expect(rendered).not.toContain('elasticache_cluster.redis');
         expect(rendered).not.toContain('cache_nodes');

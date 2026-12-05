@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { runStatus, runLambdaStatus, runStaticStatus, parseStatusArgs, getServiceHealth, getLambdaHealth, fetchCronHealth, DEGRADED_MESSAGE, STATUS_WATCH_INTERVAL_MS } from '../src/commands/status.js';
+import { runStatus, runLambdaStatus, runStaticStatus, parseStatusArgs, getServiceHealth, getLambdaHealth, fetchCronHealth, replicaStatus, meetsDesiredCount, DEGRADED_MESSAGE, STATUS_WATCH_INTERVAL_MS } from '../src/commands/status.js';
 import { safeSuffixedName } from '../src/utils/resolvers.js';
 import { runDiagnose } from '../src/commands/diagnose.js';
 import { trackEvent } from '../src/core/telemetry.js';
@@ -129,6 +129,49 @@ describe('status: health calculation', () => {
         expect(health.healthy).toBe(false);
         expect(health.alarmed).toHaveLength(1);
     });
+
+    it('is healthy when asleep at 0/0 with no alarms', () => {
+        const health = getServiceHealth({ ...healthyService, desiredCount: 0, runningCount: 0 }, []);
+        expect(health.healthy).toBe(true);
+    });
+
+    // The worker-idle scale-in alarm sits in ALARM at zero queue depth by
+    // design: it must stay visible but never flip the verdict on its own.
+    it('stays healthy when the only ALARM is the worker-idle scale-in alarm', () => {
+        const health = getServiceHealth(healthyService, [{ AlarmName: 'myapp-sqs-queue-empty', StateValue: 'ALARM' }]);
+        expect(health.healthy).toBe(true);
+        expect(health.alarmed).toHaveLength(1);
+        expect(health.idleAlarms).toHaveLength(1);
+    });
+
+    it('stays unhealthy when a blocking alarm fires alongside the idle alarm', () => {
+        const health = getServiceHealth(healthyService, [
+            { AlarmName: 'myapp-sqs-queue-empty', StateValue: 'ALARM' },
+            { AlarmName: 'myapp-high-5xx-errors', StateValue: 'ALARM' },
+        ]);
+        expect(health.healthy).toBe(false);
+        expect(health.idleAlarms).toHaveLength(1);
+        expect(health.blockingAlarms).toHaveLength(1);
+    });
+});
+
+describe('status: replica paint mirrors the verdict', () => {
+    it.each([
+        [2, 2, 'healthy'],
+        [0, 0, 'healthy'],
+        [4, 3, 'healthy'],
+        [1, 3, 'behind'],
+        [0, 3, 'down'],
+    ])('replicaStatus(%i, %i) is %s', (running, desired, expected) => {
+        expect(replicaStatus(running, desired)).toBe(expected);
+    });
+
+    it('shares one desired-count predicate with the verdict', () => {
+        expect(meetsDesiredCount(0, 0)).toBe(true);
+        expect(meetsDesiredCount(2, 2)).toBe(true);
+        expect(meetsDesiredCount(1, 2)).toBe(false);
+        expect(meetsDesiredCount(0, 3)).toBe(false);
+    });
 });
 
 describe('Command: status (mocked ECS + CloudWatch)', () => {
@@ -220,7 +263,7 @@ describe('Command: status (mocked ECS + CloudWatch)', () => {
             expect(result.healthy).toBe(false);
             expect(output.join('\n')).toContain(DEGRADED_MESSAGE);
             expect(runDiagnose).toHaveBeenCalledWith(
-                expect.objectContaining({ cluster: 'myapp-cluster', region: 'us-east-2', logGroup: '/ecs/myapp' })
+                expect.objectContaining({ cwd: expect.any(String), cluster: 'myapp-cluster', region: 'us-east-2', logGroup: '/ecs/myapp', headless: false })
             );
             expect(exitSpy).toHaveBeenCalledWith(1);
         } finally {
@@ -244,7 +287,7 @@ describe('Command: status (mocked ECS + CloudWatch)', () => {
                 expect(result.healthy).toBe(false);
                 expect(output.join('\n')).toContain(DEGRADED_MESSAGE);
                 expect(runDiagnose).toHaveBeenCalledWith(
-                    expect.objectContaining({ cluster: 'myapp-a1b2c3-cluster', region: 'us-east-2', logGroup: '/ecs/myapp-a1b2c3' })
+                    expect.objectContaining({ cwd: dir, cluster: 'myapp-a1b2c3-cluster', region: 'us-east-2', logGroup: '/ecs/myapp-a1b2c3', headless: false })
                 );
                 expect(exitSpy).toHaveBeenCalledWith(1);
             } finally {
@@ -252,6 +295,48 @@ describe('Command: status (mocked ECS + CloudWatch)', () => {
             }
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('reports healthy without auto-diagnose when only the idle alarm fires', async () => {
+        const ecsClient = mockEcsClient(healthyService);
+        const cloudWatchClient = mockCloudWatchClient([{ AlarmName: 'myapp-sqs-queue-empty', StateValue: 'ALARM', StateReason: 'Threshold Crossed' }]);
+
+        const output = [];
+        const consoleSpy = vi.spyOn(console, 'log').mockImplementation((...args) => {
+            output.push(args.join(' '));
+        });
+
+        try {
+            const result = await runStatus({ projectName: 'myapp', region: 'us-east-2', ecsClient, cloudWatchClient, ...mockSignalClients() });
+            expect(result.healthy).toBe(true);
+            expect(result.idleAlarms).toHaveLength(1);
+            expect(runDiagnose).not.toHaveBeenCalled();
+            expect(exitSpy).not.toHaveBeenCalled();
+            const text = output.join('\n');
+            expect(text).toContain('[ALARM]');
+            expect(text).toContain('myapp-sqs-queue-empty');
+            expect(text).toContain('excluded from verdict');
+        } finally {
+            consoleSpy.mockRestore();
+        }
+    });
+
+    it('hands the outer invocation mode to nested diagnose on the degraded path', async () => {
+        const ecsClient = mockEcsClient({ ...healthyService, runningCount: 1, pendingCount: 1 });
+        const cloudWatchClient = mockCloudWatchClient([]);
+        const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => { });
+
+        try {
+            const result = await runStatus({ projectName: 'myapp', region: 'us-east-2', headless: true, ecsClient, cloudWatchClient, ...mockSignalClients() });
+            expect(result.healthy).toBe(false);
+            expect(runDiagnose).toHaveBeenCalledWith(
+                expect.objectContaining({ cwd: expect.any(String), headless: true })
+            );
+            expect(result.diagnosis).toEqual({ healthy: false });
+            expect(exitSpy).not.toHaveBeenCalled();
+        } finally {
+            consoleSpy.mockRestore();
         }
     });
 
@@ -719,6 +804,22 @@ describe('status: lambda target (mocked AWS CLI)', () => {
         expect(getLambdaHealth({ State: 'Active', LastUpdateStatus: 'Failed' }).healthy).toBe(false);
         expect(getLambdaHealth({ State: 'Pending', LastUpdateStatus: 'Successful' }).healthy).toBe(false);
         expect(getLambdaHealth({}).healthy).toBe(false);
+    });
+
+    it('hands cwd and the outer invocation mode to nested diagnose when degraded', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'status-lambda-'));
+        try {
+            const failed = JSON.stringify({ Configuration: { State: 'Active', LastUpdateStatus: 'Failed' } });
+            const result = await runLambdaStatus({ projectName: 'myapp', region: 'us-east-2', headless: true, spawnSyncImpl: cliWith(failed), cwd: dir });
+            expect(result.healthy).toBe(false);
+            expect(runDiagnose).toHaveBeenCalledWith(
+                expect.objectContaining({ cwd: dir, region: 'us-east-2', headless: true })
+            );
+            expect(result.diagnosis).toEqual({ healthy: false });
+            expect(exitSpy).not.toHaveBeenCalled();
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     });
 
     it('reports a healthy function without touching ECS', async () => {

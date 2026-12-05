@@ -30,7 +30,7 @@ npx grada-run status --watch
 
 ## Automation & edge cases
 
-- Degraded means `runningCount < desiredCount` or any alarm firing. Signals read standard AWS metrics only (no custom metrics); a metrics failure degrades to `null` sections without failing the check, and signals are `null` on Lambda.
+- Degraded means `runningCount < desiredCount` or any alarm firing — except the worker-idle scale-in alarm, which sits in ALARM at zero queue depth by design: it stays visible on the dashboard with an exclusion note but never flips the verdict on its own. Signals read standard AWS metrics only (no custom metrics); a metrics failure degrades to `null` sections without failing the check, and signals are `null` on Lambda.
 - Trees with the cron addon get a `Cron` line (last run plus 24h target-error/drop counts, `null` when schedules are absent or metrics unreachable).
 - Inputs resolve automatically: region (`--region` → `AWS_REGION` → `terraform/main.tf` → `us-east-2`), cluster/service/log group from the project name (overridable via `ECS_CLUSTER` / `ECS_SERVICE` / `ECS_LOG_GROUP`); `--workspace` targets a PR-preview environment's namespaced service.
 - On [ejected](/grada/cli/eject/) projects, warns that the tree is user-owned but still reports — read-only commands never refuse.

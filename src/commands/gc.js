@@ -550,51 +550,71 @@ export function chunkArray(items = [], size = ECR_BATCH_DELETE_LIMIT) {
 // BatchDeleteImage accepts at most 100 image IDs per request.
 async function removeUntaggedImages({ ecrClient }, images) {
     let deletedImages = 0;
-    const byRepo = new Map();
-    for (const image of images || []) {
-        if (!byRepo.has(image.repositoryName)) byRepo.set(image.repositoryName, []);
-        byRepo.get(image.repositoryName).push({ imageDigest: image.imageDigest });
-    }
-    for (const [repositoryName, imageIds] of byRepo) {
-        for (const batch of chunkArray(imageIds, ECR_BATCH_DELETE_LIMIT)) {
-            const resp = await ecrClient.send(new BatchDeleteImageCommand({ repositoryName, imageIds: batch }));
-            const failed = resp?.failures?.length ?? 0;
-            if (failed > 0) {
-                console.log(color.yellow(`⚠ ${failed} of ${batch.length} image(s) in ${repositoryName} failed to delete (${resp.failures[0]?.failureCode || 'unknown'}).`));
-            }
-            deletedImages += batch.length - failed;
+    try {
+        const byRepo = new Map();
+        for (const image of images || []) {
+            if (!byRepo.has(image.repositoryName)) byRepo.set(image.repositoryName, []);
+            byRepo.get(image.repositoryName).push({ imageDigest: image.imageDigest });
         }
+        for (const [repositoryName, imageIds] of byRepo) {
+            for (const batch of chunkArray(imageIds, ECR_BATCH_DELETE_LIMIT)) {
+                const resp = await ecrClient.send(new BatchDeleteImageCommand({ repositoryName, imageIds: batch }));
+                const failed = resp?.failures?.length ?? 0;
+                if (failed > 0) {
+                    console.log(color.yellow(`⚠ ${failed} of ${batch.length} image(s) in ${repositoryName} failed to delete (${resp.failures[0]?.failureCode || 'unknown'}).`));
+                }
+                deletedImages += batch.length - failed;
+            }
+        }
+    } catch (error) {
+        if (error && typeof error === 'object') error.partialCount = deletedImages;
+        throw error;
     }
     return deletedImages;
 }
 
 async function removeOrphanedLogGroups({ logsClient }, groups) {
     let deletedLogGroups = 0;
-    for (const group of groups || []) {
-        await logsClient.send(new DeleteLogGroupCommand({ logGroupName: group.logGroupName }));
-        deletedLogGroups += 1;
+    try {
+        for (const group of groups || []) {
+            await logsClient.send(new DeleteLogGroupCommand({ logGroupName: group.logGroupName }));
+            deletedLogGroups += 1;
+        }
+    } catch (error) {
+        if (error && typeof error === 'object') error.partialCount = deletedLogGroups;
+        throw error;
     }
     return deletedLogGroups;
 }
 
 async function releaseUnattachedEips({ ec2Client }, eips) {
     let releasedEips = 0;
-    for (const eip of eips || []) {
-        await ec2Client.send(new ReleaseAddressCommand({ AllocationId: eip.AllocationId }));
-        releasedEips += 1;
+    try {
+        for (const eip of eips || []) {
+            await ec2Client.send(new ReleaseAddressCommand({ AllocationId: eip.AllocationId }));
+            releasedEips += 1;
+        }
+    } catch (error) {
+        if (error && typeof error === 'object') error.partialCount = releasedEips;
+        throw error;
     }
     return releasedEips;
 }
 
 async function removeOldManualSnapshots({ rdsClient }, snapshots) {
     let deletedSnapshots = 0;
-    for (const snap of snapshots || []) {
-        if (snap.kind === 'cluster') {
-            await rdsClient.send(new DeleteDBClusterSnapshotCommand({ DBClusterSnapshotIdentifier: snap.id }));
-        } else {
-            await rdsClient.send(new DeleteDBSnapshotCommand({ DBSnapshotIdentifier: snap.id }));
+    try {
+        for (const snap of snapshots || []) {
+            if (snap.kind === 'cluster') {
+                await rdsClient.send(new DeleteDBClusterSnapshotCommand({ DBClusterSnapshotIdentifier: snap.id }));
+            } else {
+                await rdsClient.send(new DeleteDBSnapshotCommand({ DBSnapshotIdentifier: snap.id }));
+            }
+            deletedSnapshots += 1;
         }
-        deletedSnapshots += 1;
+    } catch (error) {
+        if (error && typeof error === 'object') error.partialCount = deletedSnapshots;
+        throw error;
     }
     return deletedSnapshots;
 }
@@ -607,9 +627,10 @@ export async function deleteDiscoveredResources(clients, discovered) {
             summary[target.summary] = await target.remove(clients, discovered[target.field] || []);
         } catch (error) {
             // One target's API failure must not strand the rest:
-            // record it, zero its count, and keep deleting.
+            // record it, keep whatever it managed to delete (the
+            // remover stamps error.partialCount), and keep deleting.
             errors.push({ target: target.summary, error });
-            summary[target.summary] = 0;
+            summary[target.summary] = error?.partialCount ?? 0;
         }
     }
     if (errors.length > 0) {
@@ -873,6 +894,7 @@ async function runGcMain(input = {}) {
         del.stop(color.red('❌ Deletion partially failed.'));
         const partial = (error && typeof error === 'object' && error.partialSummary) || {};
         return failCommand({
+            noExit: isProgrammaticCall(options),
             message: `\n✖ ${error?.message || error}\n`,
             hint: '  Completed targets stay deleted; fix the cause and re-run to finish the rest.\n',
             event: 'gc_run',

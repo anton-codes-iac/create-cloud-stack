@@ -1510,6 +1510,7 @@ describe('S27: project-aware doctor checks (R2)', () => {
             await runDoctor({ cwd: tmpDir });
             const text = output.join('\n');
             expect(text).toMatch(/symlink/i);
+            expect(text).toContain('may land outside the tree');
             expect(text).toContain('database-connections.md#aurora-major-version-rollovers');
             // No migration is ever attempted here, so refusal wording
             // would be false — the caveat must stand on its own.

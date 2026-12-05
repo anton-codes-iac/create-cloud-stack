@@ -25,6 +25,16 @@ describe('packaging: published tarball contract', () => {
         expect(pkg.files).toEqual(['bin/', 'src/', 'templates/', 'package.json']);
     });
 
+    it('ships only the grada bin names (no legacy aliases)', () => {
+        // The legacy deploy-stack alias is gone: it can only return by
+        // deliberate diff, and anyone still invoking it gets npm's
+        // command-not-found instead of a stale entry point.
+        expect(pkg.bin).toEqual({
+            grada: 'bin/cli.js',
+            'grada-run': 'bin/cli.js',
+        });
+    });
+
     it('has no .npmignore to silently override the allowlist', () => {
         // When .npmignore exists npm ignores .gitignore entirely —
         // that override trap is what would ship gitignored trees

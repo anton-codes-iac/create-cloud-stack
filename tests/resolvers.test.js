@@ -102,6 +102,36 @@ describe('readTerraformOidcTrust', () => {
         ].join('\n'));
         expect(readTerraformOidcTrust(dir)).toEqual({ kind: 'string', value: 'repo:acme/widgets:*' });
     });
+
+    it('ignores commented-out entries in list trusts', () => {
+        const dir = makeTmp();
+        writeOidc(dir, '"token.actions.githubusercontent.com:sub" : [\n  "repo:acme/a:*",\n  # "repo:evil/repo:*",\n]\n');
+        expect(readTerraformOidcTrust(dir)).toEqual({ kind: 'list', entries: ['repo:acme/a:*'] });
+    });
+
+    it('ignores // comments and trailing comments in list trusts', () => {
+        const dir = makeTmp();
+        writeOidc(dir, '"token.actions.githubusercontent.com:sub" : [\n  "repo:acme/a:*", // keep\n  // "repo:evil/repo:*",\n]\n');
+        expect(readTerraformOidcTrust(dir)).toEqual({ kind: 'list', entries: ['repo:acme/a:*'] });
+    });
+
+    it('ignores block comments in list trusts', () => {
+        const dir = makeTmp();
+        writeOidc(dir, '"token.actions.githubusercontent.com:sub" : [\n  "repo:acme/a:*",\n  /* "repo:evil/repo:*", */\n]\n');
+        expect(readTerraformOidcTrust(dir)).toEqual({ kind: 'list', entries: ['repo:acme/a:*'] });
+    });
+
+    it('keeps // inside quoted strings while stripping comments', () => {
+        const dir = makeTmp();
+        writeOidc(dir, '"token.actions.githubusercontent.com:sub" : [\n  "repo:acme/a:*",\n  "x//y", # trailing\n]\n');
+        expect(readTerraformOidcTrust(dir)).toEqual({ kind: 'list', entries: ['repo:acme/a:*', 'x//y'] });
+    });
+
+    it('ignores a commented-out sub-claim key above the real one', () => {
+        const dir = makeTmp();
+        writeOidc(dir, '# "token.actions.githubusercontent.com:sub" : "repo:evil/repo:*"\n"token.actions.githubusercontent.com:sub" : "repo:acme/widgets:*"\n');
+        expect(readTerraformOidcTrust(dir)).toEqual({ kind: 'string', value: 'repo:acme/widgets:*' });
+    });
 });
 
 describe('readRenderedContainerEnvNames', () => {

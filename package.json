@@ -11,8 +11,7 @@
   ],
   "bin": {
     "grada": "bin/cli.js",
-    "grada-run": "bin/cli.js",
-    "deploy-stack": "bin/cli.js"
+    "grada-run": "bin/cli.js"
   },
   "files": [
     "bin/",

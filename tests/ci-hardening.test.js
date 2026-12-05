@@ -144,9 +144,10 @@ describe('Terraform templates suppress accepted AWS trade-offs', () => {
         expect(tf).toContain('trivy:ignore:AVD-AWS-0011');
     });
 
-    it('Valkey replication group ignores at-rest (0045) and transit (0051) encryption', () => {
+    it('Valkey replication group encrypts at rest explicitly and ignores transit (0051) only', () => {
         const tf = readRepo('templates/terraform/addons/redis.tf');
-        expect(tf).toContain('trivy:ignore:AVD-AWS-0045');
+        expect(tf).toContain('at_rest_encryption_enabled = true');
+        expect(tf).not.toContain('trivy:ignore:AVD-AWS-0045');
         expect(tf).toContain('trivy:ignore:AVD-AWS-0051');
     });
 });

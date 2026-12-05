@@ -36,7 +36,6 @@ resource "aws_security_group" "redis" {
 # --- ElastiCache for Valkey Replication Group ---
 # Valkey requires aws_elasticache_replication_group even for a single node:
 # the aws_elasticache_cluster API rejects engine = "valkey".
-# trivy:ignore:AVD-AWS-0045 - At-rest encryption disabled as a cost-saving trade-off for non-sensitive cache data
 # trivy:ignore:AVD-AWS-0051 - Transit encryption disabled as a cost-saving trade-off for single-AZ cache traffic
 resource "aws_elasticache_replication_group" "redis" {
   # replication_group_id allows at most 40 chars and must start with a letter.
@@ -53,6 +52,9 @@ resource "aws_elasticache_replication_group" "redis" {
   subnet_group_name          = aws_elasticache_subnet_group.redis.name
   security_group_ids         = [aws_security_group.redis.id]
   automatic_failover_enabled = false
+  # Explicitly enabled (matches the AWS default): the secure state stays
+  # verifiable instead of implied, so no trivy exception is needed.
+  at_rest_encryption_enabled = true
   tags                       = { Name = "${local.app_name}-redis" }
 }
 

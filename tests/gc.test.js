@@ -776,6 +776,24 @@ describe('gc: safety guards', () => {
         }
     });
 
+    it('returns the partial failure instead of exiting for programmatic callers', async () => {
+        const prev = mockEcrSend.getMockImplementation();
+        mockEcrSend.mockImplementation(async (cmd) => {
+            if (cmd instanceof MockBatchDeleteImageCommand) throw new Error('ECR boom');
+            return prev(cmd);
+        });
+        const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => { });
+        const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => { });
+        try {
+            const result = await runGc({ projectName: PROJECT, region: 'us-east-2', headless: true });
+            expect(result).toEqual(expect.objectContaining({ ok: false, reason: 'gc-partial-delete-failed' }));
+            expect(exitSpy).not.toHaveBeenCalled();
+        } finally {
+            consoleSpy.mockRestore();
+            exitSpy.mockRestore();
+        }
+    });
+
     it('refuses loudly when headless without approval flags instead of abandoning the delete prompt', async () => {
         const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => { });
         const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => { });
@@ -889,6 +907,49 @@ describe('gc: ECR batch-delete chunking', () => {
             }
         )).rejects.toThrow(/partially failed/);
         expect(logsSend).toHaveBeenCalled();
+    });
+
+    it('reports partial progress for every target that fails midway', async () => {
+        // Each target deletes one item, then its API fails: the summary
+        // must carry the partial counts, not zeroes.
+        const ecrSend = vi.fn()
+            .mockResolvedValueOnce({})
+            .mockRejectedValueOnce(new Error('ECR boom'));
+        const logsSend = vi.fn()
+            .mockResolvedValueOnce({})
+            .mockRejectedValueOnce(new Error('logs boom'));
+        const ec2Send = vi.fn()
+            .mockResolvedValueOnce({})
+            .mockRejectedValueOnce(new Error('EC2 boom'));
+        const rdsSend = vi.fn()
+            .mockResolvedValueOnce({})
+            .mockRejectedValueOnce(new Error('RDS boom'));
+
+        let caught = null;
+        try {
+            await deleteDiscoveredResources(
+                { ecrClient: { send: ecrSend }, logsClient: { send: logsSend }, ec2Client: { send: ec2Send }, rdsClient: { send: rdsSend } },
+                {
+                    untaggedImages: [
+                        { repositoryName: `${PROJECT}-repo-a`, imageDigest: 'sha256:a' },
+                        { repositoryName: `${PROJECT}-repo-b`, imageDigest: 'sha256:b' },
+                    ],
+                    orphanedLogGroups: [{ logGroupName: '/ecs/a' }, { logGroupName: '/ecs/b' }],
+                    unattachedEips: [{ AllocationId: 'eipalloc-a' }, { AllocationId: 'eipalloc-b' }],
+                    oldManualSnapshots: [{ id: 'snap-a' }, { id: 'snap-b' }],
+                }
+            );
+        } catch (error) {
+            caught = error;
+        }
+        expect(caught).not.toBeNull();
+        expect(caught.partialSummary).toEqual({
+            deletedImages: 1,
+            deletedLogGroups: 1,
+            releasedEips: 1,
+            deletedSnapshots: 1,
+        });
+        expect(caught.message).toMatch(/deletedImages.*ECR boom/);
     });
 
     it('sends exactly one request for 100 images', async () => {

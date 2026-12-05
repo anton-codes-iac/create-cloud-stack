@@ -56,6 +56,30 @@ function normalizeAlarm(alarm) {
     };
 }
 
+// Owned worker-idle alarm (worker addon): sits in ALARM at zero queue
+// depth BY DESIGN as the scale-in trigger. It stays visible on the
+// dashboard but never flips the verdict on its own — an idle worker is
+// a healthy worker. The suffix match is exact: grada owns these names.
+const IDLE_SCALE_IN_ALARM_SUFFIX = '-sqs-queue-empty';
+
+export function isIdleScaleInAlarm(alarm) {
+    return String(alarm?.name || '').endsWith(IDLE_SCALE_IN_ALARM_SUFFIX);
+}
+
+// Single desired-count predicate shared by the verdict and the replica
+// paint: the two must never disagree about what "enough" means.
+export function meetsDesiredCount(runningCount, desiredCount) {
+    return runningCount >= desiredCount;
+}
+
+// Paint classifier for the replica summary. Green iff the verdict's
+// replica leg holds — including 0/0 asleep — so paint mirrors health.
+export function replicaStatus(runningCount, desiredCount) {
+    if (meetsDesiredCount(runningCount, desiredCount)) return 'healthy';
+    if (runningCount <= 0) return 'down';
+    return 'behind';
+}
+
 export function getServiceHealth(serviceDesc, alarms = []) {
     const desiredCount = serviceDesc?.desiredCount ?? 0;
     const runningCount = serviceDesc?.runningCount ?? 0;
@@ -63,8 +87,10 @@ export function getServiceHealth(serviceDesc, alarms = []) {
     const status = serviceDesc?.status || 'UNKNOWN';
     const normalizedAlarms = (alarms || []).map(normalizeAlarm);
     const alarmed = normalizedAlarms.filter((a) => a.state === 'ALARM');
-    const healthy = Boolean(serviceDesc) && runningCount >= desiredCount && alarmed.length === 0;
-    return { serviceDesc: serviceDesc || null, desiredCount, runningCount, pendingCount, status, alarms: normalizedAlarms, alarmed, healthy };
+    const idleAlarms = alarmed.filter(isIdleScaleInAlarm);
+    const blockingAlarms = alarmed.filter((a) => !isIdleScaleInAlarm(a));
+    const healthy = Boolean(serviceDesc) && meetsDesiredCount(runningCount, desiredCount) && blockingAlarms.length === 0;
+    return { serviceDesc: serviceDesc || null, desiredCount, runningCount, pendingCount, status, alarms: normalizedAlarms, alarmed, idleAlarms, blockingAlarms, healthy };
 }
 
 export function formatAlarmBadge(state) {
@@ -76,10 +102,11 @@ export function formatAlarmBadge(state) {
 
 function formatReplicas(runningCount, desiredCount, pendingCount) {
     const summary = `${runningCount}/${desiredCount}`;
+    const state = replicaStatus(runningCount, desiredCount);
     let painted = summary;
-    if (runningCount <= 0) painted = color.red(summary);
-    else if (runningCount < desiredCount) painted = color.yellow(summary);
-    else painted = color.green(summary);
+    if (state === 'healthy') painted = color.green(summary);
+    else if (state === 'down') painted = color.red(summary);
+    else painted = color.yellow(summary);
     if (pendingCount > 0) painted += color.dim(` (${pendingCount} pending)`);
     return painted;
 }
@@ -122,6 +149,21 @@ function statusJsonError({ message, reason = null, extra = {} }) {
     };
     console.log(JSON.stringify(envelope, null, 2));
     return envelope;
+}
+
+// Shared degraded branch for the Lambda + ECS paths: one message, one
+// tracking call, one diagnose handoff. The nested diagnose inherits the
+// outer tree (cwd) and the outer invocation mode (headless iff the outer
+// call is programmatic) so it examines the right project and can never
+// exit under a programmatic caller. --json and watchMode return before
+// this helper runs, so MCP/JSON callers never auto-diagnose.
+async function handleDegradedStatus({ payload, projectName, options, noExit, diagnoseInput }) {
+    console.log(color.yellow(DEGRADED_MESSAGE));
+    await trackFailure('status_run', { projectName, healthy: false, degraded: true, reason: 'degraded' });
+    if (options.watchMode) return { ...payload, watchMode: true };
+    const diagnosis = await runDiagnose({ ...diagnoseInput, headless: isProgrammaticCall(options) });
+    await failCommand({ exitCode: 1, noExit });
+    return { ...payload, diagnosis };
 }
 
 // Lambda health via the AWS CLI (`get-function`), mirroring the ECS status
@@ -254,12 +296,7 @@ export async function runLambdaStatus(input = {}) {
     printLambdaDashboard({ functionName, configuration, health, cron });
 
     if (!health.healthy) {
-        console.log(color.yellow(DEGRADED_MESSAGE));
-        await trackFailure('status_run', { projectName, healthy: false, degraded: true, reason: 'degraded' });
-        if (options.watchMode) return { ...payload, watchMode: true };
-        const diagnosis = await runDiagnose({ cwd, region });
-        await failCommand({ exitCode: 1, noExit });
-        return { ...payload, diagnosis };
+        return handleDegradedStatus({ payload, projectName, options, noExit, diagnoseInput: { cwd, region } });
     }
 
     outro(color.green('All systems healthy. ✅'));
@@ -466,6 +503,9 @@ function printDashboard({ serviceName, cluster, health, signals, cron }) {
             console.log(`    ${formatAlarmBadge(alarm.state)} ${alarm.name}`);
         }
     }
+    if (health.idleAlarms?.length > 0) {
+        console.log(`  ${color.dim(`(${health.idleAlarms.length} idle-scale-in alarm${health.idleAlarms.length === 1 ? '' : 's'} excluded from verdict: queue-empty by design.)`)}`);
+    }
     const { alb, ecs, db } = signals || {};
     if (!alb && !ecs && !db) {
         console.log(`  ${color.bold('Signals:')} ${color.dim('telemetry unavailable.')}`);
@@ -616,6 +656,7 @@ async function runStatusMain(input = {}) {
                 pendingCount: health.pendingCount,
             },
             alarms: health.alarms,
+            idleAlarms: health.idleAlarms,
             signals,
             ...(signalsError ? { signalsError } : {}),
             cron,
@@ -633,12 +674,7 @@ async function runStatusMain(input = {}) {
         printDashboard({ serviceName, cluster, health, signals, cron });
 
         if (!health.healthy) {
-            console.log(color.yellow(DEGRADED_MESSAGE));
-            await trackFailure('status_run', { projectName, healthy: false, degraded: true, reason: 'degraded' });
-            if (options.watchMode) return { ...payload, watchMode: true };
-            const diagnosis = await runDiagnose({ cluster, region, logGroup });
-            await failCommand({ exitCode: 1, noExit });
-            return { ...payload, diagnosis };
+            return handleDegradedStatus({ payload, projectName, options, noExit, diagnoseInput: { cwd, cluster, region, logGroup } });
         }
 
         outro(color.green('All systems healthy. ✅'));

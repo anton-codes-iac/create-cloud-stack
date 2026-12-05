@@ -190,18 +190,60 @@ export function readTerraformProjectName(cwd = process.cwd()) {
 // list, or a non-literal (var/ref/function) claim. Null when the file or
 // claim is absent. Callers distinguish "no trust" (null) from "trust we
 // cannot render" (list/unparseable) so re-init never silently widens.
+// Strips HCL comments (`#`, `//`, `/* */`) outside quoted strings so
+// structural matching never reads commented-out code. Quote handling
+// mirrors scanBracketBlock (escapes honored, so a `//` inside a string
+// survives). No heredoc tracking: oidc.tf trusts are expression
+// claims, never heredocs. An unterminated block comment or string
+// consumes the rest — matching Terraform, which rejects the file.
+function stripHclComments(content) {
+    let out = '';
+    let i = 0;
+    while (i < content.length) {
+        const ch = content[i];
+        if (ch === '"') {
+            const start = i;
+            i += 1;
+            while (i < content.length && content[i] !== '"') i += content[i] === '\\' ? 2 : 1;
+            i += 1;
+            out += content.slice(start, i);
+            continue;
+        }
+        if (ch === '#') {
+            while (i < content.length && content[i] !== '\n') i += 1;
+            continue;
+        }
+        if (ch === '/' && content[i + 1] === '/') {
+            while (i < content.length && content[i] !== '\n') i += 1;
+            continue;
+        }
+        if (ch === '/' && content[i + 1] === '*') {
+            i += 2;
+            while (i < content.length && !(content[i] === '*' && content[i + 1] === '/')) i += 1;
+            i += 2;
+            continue;
+        }
+        out += ch;
+        i += 1;
+    }
+    return out;
+}
+
 export function readTerraformOidcTrust(cwd = process.cwd()) {
     const base = resolveCwd({}, cwd);
     const oidcTf = readFileSafe(path.join(base, 'terraform', 'oidc.tf'));
     if (!oidcTf) return null;
+    // Match against comment-free code: commented-out entries, keys, or
+    // role blocks must never read as live trust.
+    const code = stripHclComments(oidcTf);
     // Dual-role files carry two claims: anchor on the deploy role block so
     // re-init resolves trust from the deploy claim even if the file is
     // reordered. Legacy single-role files fall back to the first claim.
     // The value is classified in place (never skipped past): a non-literal
     // deploy claim must read unparseable, not silently resolve to the
     // preview claim further down.
-    const deployScope = oidcTf.match(/resource\s+"aws_iam_role"\s+"github_actions_deploy"[\s\S]*/);
-    const scope = deployScope ? deployScope[0] : oidcTf;
+    const deployScope = code.match(/resource\s+"aws_iam_role"\s+"github_actions_deploy"[\s\S]*/);
+    const scope = deployScope ? deployScope[0] : code;
     const keyMatch = scope.match(/"token\.actions\.githubusercontent\.com:sub"\s*:\s*/);
     if (!keyMatch) return null;
     const after = scope.slice(keyMatch.index + keyMatch[0].length);
